@@ -140,17 +140,17 @@ def _is_api_failure(r1: dict[str, Any]) -> bool:
 
 def round2_queue(state: dict[str, Any], tokens: list[str]) -> list[tuple[str, str]]:
     """Return Round 2 execution order:
-    1. API-error / API-timeout failures first
-    2. High-PDM items (pdm_score > 0.7, descending)
-    3. Remaining Class 2 items
-    4. Remaining Class 3 items
+    1. API-error / API-timeout failures first (class_3_no_result)
+    2. PDM == 1.0 items (pdm_score >= 0.9999)
+    3. Remaining non-API class_3_no_result & early-violation items (first_violation_step < 6)
+    4. Remaining class_2 items with PDM < 1.0 (already usable under PDM < 1.0)
     """
     api_retry: list[tuple[str, str]] = []
-    high_pdm: list[tuple[float, int, str, str]] = []
-    rest_class2: list[tuple[str, str]] = []
-    rest_class3: list[tuple[str, str]] = []
+    pdm_eq_one: list[tuple[str, str]] = []
+    rest_unresolved: list[tuple[str, str]] = []
+    rest_sub_one: list[tuple[str, str]] = []
     items = state.get("items") or {}
-    for idx, tok in enumerate(tokens):
+    for tok in tokens:
         rec = items.get(tok) or {}
         if rec.get("round2"):
             continue
@@ -162,15 +162,16 @@ def round2_queue(state: dict[str, Any], tokens: list[str]) -> list[tuple[str, st
             api_retry.append((tok, bucket))
             continue
         pdm = r1.get("pdm_score")
-        if isinstance(pdm, (int, float)) and float(pdm) > 0.7:
-            high_pdm.append((-float(pdm), idx, tok, bucket))
+        if isinstance(pdm, (int, float)) and float(pdm) >= 0.9999:
+            pdm_eq_one.append((tok, bucket))
             continue
-        if bucket == "class_2_retry_speed":
-            rest_class2.append((tok, bucket))
+        fvs = r1.get("first_violation_step")
+        early_viol = isinstance(fvs, (int, float)) and float(fvs) < 6
+        if bucket == "class_3_no_result" or early_viol:
+            rest_unresolved.append((tok, bucket))
         else:
-            rest_class3.append((tok, bucket))
-    high_pdm.sort()
-    return api_retry + [(tok, b) for _, _, tok, b in high_pdm] + rest_class2 + rest_class3
+            rest_sub_one.append((tok, bucket))
+    return api_retry + pdm_eq_one + rest_unresolved + rest_sub_one
 
 
 def _latest_new_run_dir(logs_root: Path, before_dirs: set[str]) -> Path | None:

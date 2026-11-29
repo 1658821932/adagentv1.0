@@ -68,29 +68,7 @@ def test_classify_three_buckets_and_variable_threshold(tmp_path, monkeypatch):
     assert v_to["tool05_status"] == "timeout"
 
 
-def test_round2_runs_class2_before_class3():
-    from scripts.run_batch_generation import round2_queue
-
-    tokens = ["t1", "t2", "t3", "t4", "t5"]
-    state = {
-        "items": {
-            "t1": {"round1": {"bucket": "class_3_no_result"}},
-            "t2": {"round1": {"bucket": "class_1_success"}},
-            "t3": {"round1": {"bucket": "class_2_retry_speed"}},
-            "t4": {"round1": {"bucket": "class_3_no_result"}},
-            "t5": {"round1": {"bucket": "class_2_retry_speed"}},
-        }
-    }
-    q = round2_queue(state, tokens)
-    assert q == [
-        ("t3", "class_2_retry_speed"),
-        ("t5", "class_2_retry_speed"),
-        ("t1", "class_3_no_result"),
-        ("t4", "class_3_no_result"),
-    ]
-
-
-def test_round2_priority_api_then_high_pdm_then_rest(tmp_path):
+def test_round2_priority_api_then_pdm_eq_one_then_rest(tmp_path):
     from scripts.run_batch_generation import round2_queue
 
     api_dir = tmp_path / "run_api"
@@ -103,16 +81,17 @@ def test_round2_priority_api_then_high_pdm_then_rest(tmp_path):
     ok_dir = tmp_path / "run_normal_timeout"
     (ok_dir / "tools" / "step_00_failure_analyzer").mkdir(parents=True)
 
-    tokens = ["t_low_c2", "t_high_c2", "t_api", "t_hang", "t_norm_c3", "t_top_c2"]
+    tokens = ["t_sub1", "t_ok", "t_api", "t_hang", "t_norm_c3", "t_eq1", "t_early"]
     state = {
         "items": {
-            "t_low_c2": {"round1": {"bucket": "class_2_retry_speed", "pdm_score": 0.65}},
-            "t_high_c2": {"round1": {"bucket": "class_2_retry_speed", "pdm_score": 0.78}},
+            "t_sub1": {"round1": {"bucket": "class_2_retry_speed", "pdm_score": 0.78}},
+            "t_ok": {"round1": {"bucket": "class_1_success", "pdm_score": 0.0}},
             "t_api": {"round1": {"bucket": "class_3_no_result", "run_dir": str(api_dir)}},
             "t_hang": {"round1": {"bucket": "class_3_no_result", "timed_out": True, "run_dir": str(hang_dir)}},
             "t_norm_c3": {"round1": {"bucket": "class_3_no_result", "timed_out": True, "run_dir": str(ok_dir)}},
-            "t_top_c2": {"round1": {"bucket": "class_2_retry_speed", "pdm_score": 1.0}},
+            "t_eq1": {"round1": {"bucket": "class_2_retry_speed", "pdm_score": 1.0}},
+            "t_early": {"round1": {"bucket": "class_2_retry_speed", "pdm_score": 0.0, "first_violation_step": 4.0}},
         }
     }
     q = round2_queue(state, tokens)
-    assert [t for t, _ in q] == ["t_api", "t_hang", "t_top_c2", "t_high_c2", "t_low_c2", "t_norm_c3"]
+    assert [t for t, _ in q] == ["t_api", "t_hang", "t_eq1", "t_norm_c3", "t_early", "t_sub1"]
