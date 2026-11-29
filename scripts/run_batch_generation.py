@@ -99,22 +99,78 @@ def _load_state(state_path: Path, *, simulation: str, pdm_threshold: float, tool
     }
 
 
+_API_ERROR_MARKERS = (
+    "DashScope embedding error",
+    "APIConnectionError",
+    "RemoteProtocolError",
+    "Connection error",
+    "RateLimitError",
+    "status=400",
+    "status=429",
+    "status=502",
+    "status=503",
+    "status=504",
+    "embedding 后端不可用",
+    "检索后端不可用",
+)
+
+
+def _is_api_failure(r1: dict[str, Any]) -> bool:
+    """Detect whether a Round 1 non-success item failed or timed out due to upstream API errors."""
+    run_dir_raw = r1.get("run_dir")
+    if not run_dir_raw:
+        return False
+    run_dir = Path(str(run_dir_raw))
+    if not run_dir.is_dir():
+        return False
+    # Case 1: explicit API error marker in run logs
+    for fname in ("final_state.json", "REPORT.md", "agent.jsonl"):
+        fp = run_dir / fname
+        if fp.is_file():
+            txt = fp.read_text(encoding="utf-8", errors="ignore")
+            if any(m in txt for m in _API_ERROR_MARKERS):
+                return True
+    # Case 2: outer timeout before even completing step 0 (hung on LLM API connection)
+    if r1.get("timed_out"):
+        tools_dir = run_dir / "tools"
+        if not tools_dir.is_dir() or not any(tools_dir.iterdir()):
+            return True
+    return False
+
+
 def round2_queue(state: dict[str, Any], tokens: list[str]) -> list[tuple[str, str]]:
-    """Return Round 2 execution order: ALL Class 2 items first, then ALL Class 3 items."""
-    class2: list[tuple[str, str]] = []
-    class3: list[tuple[str, str]] = []
+    """Return Round 2 execution order:
+    1. API-error / API-timeout failures first
+    2. High-PDM items (pdm_score > 0.7, descending)
+    3. Remaining Class 2 items
+    4. Remaining Class 3 items
+    """
+    api_retry: list[tuple[str, str]] = []
+    high_pdm: list[tuple[float, int, str, str]] = []
+    rest_class2: list[tuple[str, str]] = []
+    rest_class3: list[tuple[str, str]] = []
     items = state.get("items") or {}
-    for tok in tokens:
+    for idx, tok in enumerate(tokens):
         rec = items.get(tok) or {}
         if rec.get("round2"):
             continue
         r1 = rec.get("round1") or {}
         bucket = r1.get("bucket")
+        if bucket not in ("class_2_retry_speed", "class_3_no_result"):
+            continue
+        if bucket == "class_3_no_result" and _is_api_failure(r1):
+            api_retry.append((tok, bucket))
+            continue
+        pdm = r1.get("pdm_score")
+        if isinstance(pdm, (int, float)) and float(pdm) > 0.7:
+            high_pdm.append((-float(pdm), idx, tok, bucket))
+            continue
         if bucket == "class_2_retry_speed":
-            class2.append((tok, bucket))
-        elif bucket == "class_3_no_result":
-            class3.append((tok, bucket))
-    return class2 + class3
+            rest_class2.append((tok, bucket))
+        else:
+            rest_class3.append((tok, bucket))
+    high_pdm.sort()
+    return api_retry + [(tok, b) for _, _, tok, b in high_pdm] + rest_class2 + rest_class3
 
 
 def _latest_new_run_dir(logs_root: Path, before_dirs: set[str]) -> Path | None:

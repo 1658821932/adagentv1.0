@@ -88,3 +88,31 @@ def test_round2_runs_class2_before_class3():
         ("t1", "class_3_no_result"),
         ("t4", "class_3_no_result"),
     ]
+
+
+def test_round2_priority_api_then_high_pdm_then_rest(tmp_path):
+    from scripts.run_batch_generation import round2_queue
+
+    api_dir = tmp_path / "run_api"
+    api_dir.mkdir()
+    (api_dir / "final_state.json").write_text('{"error": "DashScope embedding error: status=400"}')
+
+    hang_dir = tmp_path / "run_hang"
+    hang_dir.mkdir()
+
+    ok_dir = tmp_path / "run_normal_timeout"
+    (ok_dir / "tools" / "step_00_failure_analyzer").mkdir(parents=True)
+
+    tokens = ["t_low_c2", "t_high_c2", "t_api", "t_hang", "t_norm_c3", "t_top_c2"]
+    state = {
+        "items": {
+            "t_low_c2": {"round1": {"bucket": "class_2_retry_speed", "pdm_score": 0.65}},
+            "t_high_c2": {"round1": {"bucket": "class_2_retry_speed", "pdm_score": 0.78}},
+            "t_api": {"round1": {"bucket": "class_3_no_result", "run_dir": str(api_dir)}},
+            "t_hang": {"round1": {"bucket": "class_3_no_result", "timed_out": True, "run_dir": str(hang_dir)}},
+            "t_norm_c3": {"round1": {"bucket": "class_3_no_result", "timed_out": True, "run_dir": str(ok_dir)}},
+            "t_top_c2": {"round1": {"bucket": "class_2_retry_speed", "pdm_score": 1.0}},
+        }
+    }
+    q = round2_queue(state, tokens)
+    assert [t for t, _ in q] == ["t_api", "t_hang", "t_top_c2", "t_high_c2", "t_low_c2", "t_norm_c3"]
