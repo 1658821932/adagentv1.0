@@ -140,11 +140,13 @@ def prepare(args):
         cfg.data.train.update(ann_file=str(ann), nav_filter_path=str(target_tokens),
             finetune_yaml=[str(target_tokens)], folder_name=[name],
             customized_filter=None, include_real_failures=False, normal_ratio=0)
-        cfg.model.planning_head.update(rl_finetuning=True, reward_shaping=True,
+        cfg.model.planning_head.update(rl_finetuning=(os.environ.get("WE_DISABLE_RL_FINETUNING", "0") != "1"), reward_shaping=True,
             vocab_path=str(runtime / "data/alg_engine/test_8192_kmeans.npy"))
         if args.get("kl_weight") is not None:
             rl_w = dict(cfg.model.planning_head.get("rl_loss_weight", {}))
             rl_w["kl"] = float(args["kl_weight"])
+            if os.environ.get("WE_RL_ENTROPY_WEIGHT") is not None:
+                rl_w["entropy"] = float(os.environ["WE_RL_ENTROPY_WEIGHT"])
             cfg.model.planning_head["rl_loss_weight"] = rl_w
             report["kl_weight"] = float(args["kl_weight"])
         filter_desc = (f"closed-loop PDM total score < {max_pdm_score}"

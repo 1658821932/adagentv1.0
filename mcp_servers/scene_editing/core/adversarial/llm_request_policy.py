@@ -2,13 +2,14 @@
 from copy import deepcopy
 from os import getenv
 
-DIALECTS = {'thinking', 'qwen', 'kimi'}
+DIALECTS = {'thinking', 'qwen', 'kimi', 'openai'}
 # 界面上只有低/中/高三档，这里翻译成各 dialect 自己的刻度
 LEVEL_TO_EFFORT = {'thinking': {'low': 'low', 'medium': 'high', 'high': 'max'},
                    'qwen': {'low': 'low', 'medium': 'medium', 'high': 'xhigh'},
-                   'kimi': {'low': 'low', 'medium': 'high', 'high': 'max'}}
+                   'kimi': {'low': 'low', 'medium': 'high', 'high': 'max'},
+                   'openai': {'low': 'low', 'medium': 'medium', 'high': 'high'}}
 EFFORTS = {'thinking': {'low', 'high', 'max'}, 'qwen': {'low', 'medium', 'xhigh'},
-           'kimi': {'low', 'high', 'max'}}
+           'kimi': {'low', 'high', 'max'}, 'openai': {'low', 'medium', 'high'}}
 
 
 def validate_request_policy(profile):
@@ -17,7 +18,7 @@ def validate_request_policy(profile):
         return
     dialect = profile.get('request_dialect')
     if dialect not in DIALECTS:
-        raise ValueError('request_dialect must be thinking, qwen or kimi')
+        raise ValueError('request_dialect must be thinking, qwen, kimi or openai')
     mode = profile.get('thinking_mode')
     if mode not in ('enabled', 'disabled'):
         raise ValueError('thinking_mode must be enabled or disabled')

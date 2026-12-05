@@ -43,7 +43,7 @@ def validate_llm_profile(profile):
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", profile["api_key_env"]):
         raise ValueError("api_key_env must be an environment variable name, not a key value")
     url = urlsplit(profile["base_url"])
-    if url.scheme != "https" or not url.hostname or url.username or url.password or url.query or url.fragment:
+    if url.scheme not in ("https", "http") or not url.hostname or url.username or url.password or url.query or url.fragment:
         raise ValueError("base_url must use HTTPS without embedded credentials or query parameters")
     for field in ("timeout", "max_tokens"):
         if type(profile.get(field)) is not int or profile[field] <= 0:

@@ -84,5 +84,16 @@
     "request_dialect": "kimi",
     "thinking_mode": "enabled",
     "tool_choice_policy": "auto"
+  },
+  "gpt6": {
+    "base_url": "http://168.138.175.149/v1",
+    "model": "gpt-6.2-sol",
+    "api_key_env": "GPT_API_KEY",
+    "timeout": 300,
+    "max_tokens": 65536,
+    "request_dialect": "openai",
+    "thinking_mode": "enabled",
+    "reasoning_effort": "medium",
+    "tool_choice_policy": "auto"
   }
 }

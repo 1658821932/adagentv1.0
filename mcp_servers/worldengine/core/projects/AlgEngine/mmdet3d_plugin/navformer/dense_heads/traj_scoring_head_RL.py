@@ -283,6 +283,12 @@ class TrajScoringHeadRL(nn.Module):
         vocab = result["trajectory_vocab"][None, :, 4::5, :2]
         dist = torch.linalg.norm(vocab - sdc_planning[..., :2], dim=-1) * sdc_planning_mask[:, :, :, 0]
         imi_label = torch.argmin(dist.sum(-1), dim=-1)
+        import os as _os_imi
+        if _os_imi.environ.get("WE_NORM_IMI_SUFFIX", "") and sdc_planning_mask.sum() == 0 and "orig_imi" in result:
+            _safe = (gt_pdm_score["drivable_area_compliance"] > 0.5) & (gt_pdm_score["no_at_fault_collisions"] > 0.5) & (gt_pdm_score["score"] > 0.8)
+            _masked_orig = result["orig_imi"].detach().masked_fill(~_safe, -1e9)
+            _has_safe = _safe.any(dim=-1)
+            imi_label = torch.where(_has_safe, torch.argmax(_masked_orig, dim=-1), imi_label)
 
         if 'fail_mask' in gt_pdm_score.keys():
             soft_imi_label = torch.softmax(-dist.sum(-1),dim=-1)
@@ -337,6 +343,31 @@ class TrajScoringHeadRL(nn.Module):
             loss_dict.update(
                 self.compute_RL_loss(result, gt_pdm_score)
             )
+        import os as _os
+        _lwf_da_w = float(_os.environ.get("WE_LWF_DA_WEIGHT", "0.0"))
+        _lwf_imi_w = float(_os.environ.get("WE_LWF_IMI_WEIGHT", "0.0"))
+        if _lwf_da_w > 0.0 and "orig_da" in result:
+            loss_dict["loss.lwf_da"] = _lwf_da_w * torch.mean(
+                F.binary_cross_entropy(
+                    result["da"].clamp(1e-6, 1.0 - 1e-6),
+                    result["orig_da"].detach().clamp(1e-6, 1.0 - 1e-6),
+                    reduction="none",
+                )
+            )
+        if _lwf_imi_w > 0.0 and "orig_imi" in result:
+            _p_orig = F.softmax(result["orig_imi"].detach(), dim=-1)
+            _log_p = F.log_softmax(result["imi"], dim=-1)
+            loss_dict["loss.lwf_imi"] = _lwf_imi_w * torch.mean(
+                F.kl_div(_log_p, _p_orig, reduction="none").sum(dim=-1)
+            )
+        _standalone_kl_w = float(_os.environ.get("WE_STANDALONE_KL_WEIGHT", "0.0"))
+        if _standalone_kl_w > 0.0 and "orig_imi" in result:
+            _cur_log_pi = self.compute_log_pi(result, "")
+            _ref_log_pi = self.compute_log_pi(result, "orig_").detach()
+            _cur_log_probs = F.log_softmax(_cur_log_pi, dim=-1)
+            _ref_log_probs = F.log_softmax(_ref_log_pi, dim=-1)
+            _cur_pi = F.softmax(_cur_log_pi, dim=-1)
+            loss_dict["loss.standalone_kl"] = _standalone_kl_w * (_cur_pi * (_cur_log_probs - _ref_log_probs)).sum(dim=-1).mean()
 
         return loss_dict
     

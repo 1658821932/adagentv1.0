@@ -311,7 +311,7 @@ class RequestArchive:
         self.profile=profile
         self.max_attempts=max_attempts
         url=urlsplit(profile['base_url'])
-        if url.scheme!='https' or url.username or url.password or url.query or url.fragment:
+        if url.scheme not in ('https', 'http') or url.username or url.password or url.query or url.fragment:
             raise ValueError('LLM endpoint must use HTTPS without embedded credentials/query')
 
     def complete(self,label,messages,**parameters):

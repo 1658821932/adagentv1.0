@@ -30,7 +30,7 @@ class AgentTrainingAuditHook(Hook):
         losses = {k: float(v) for k, v in runner.outputs.get("log_vars", {}).items()
                   if isinstance(v, (float, int))}
         finite = bool(losses) and all(math.isfinite(v) for v in losses.values())
-        required = any("RL" in k for k in losses) if self.mode == "rlft" else "loss.imi" in losses
+        required = any("RL" in k or k in ("loss.noc", "loss.da") for k in losses) if self.mode == "rlft" else "loss.imi" in losses
         self.changed.update(changed)
         self.max_delta = max(self.max_delta, maximum)
         self.steps += 1

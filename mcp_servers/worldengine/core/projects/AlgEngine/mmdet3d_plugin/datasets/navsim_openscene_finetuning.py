@@ -154,7 +154,12 @@ class NavSimOpenSceneE2EFineTune(NavSimOpenSceneE2E):
     def get_data_info(self, index, prev_frame=False, **kwargs):
         data_info = super(NavSimOpenSceneE2EFineTune, self).get_data_info(index, prev_frame=prev_frame, **kwargs)
         if not prev_frame:
-            data_info['fail_mask'] = self.finetuning_mask[index]
+            fm = self.finetuning_mask[index]
+            import os as _os
+            _suf = _os.environ.get("WE_NORM_IMI_SUFFIX", "")
+            if _suf and str(self.data_infos[index].get("log_name", "")).endswith(_suf):
+                fm = 0
+            data_info['fail_mask'] = fm
         else:
             data_info['fail_mask'] = 0
         return data_info
