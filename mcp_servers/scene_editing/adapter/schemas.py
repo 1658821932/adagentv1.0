@@ -56,6 +56,7 @@ class EgoHistoryRoute(InputModel):
 
 
 class AttackInput(InputModel):
+    attack_input_ref: NonEmptyStr | None = Field(default=None, description="Optional saved edit_planner (tool04) output.json path. Loads result.attack_input verbatim as base arguments; any explicitly supplied fields override it.")
     scene_ref: SceneReference | NonEmptyStr = Field(description="Full source-scene reference or saved retrieval-result JSON path.")
     instruction: NonEmptyStr = Field(description="Qualitative vehicle-edit request for the selected source scene.")
     operation: Literal["auto", "edit_existing", "add_vehicle", "ego_only"] = Field(description="auto lets the SubAgent select/switch existing or added actors using plan_options. Explicit operations remain binding caller requirements.")
@@ -83,8 +84,16 @@ class AttackInput(InputModel):
     @model_validator(mode="before")
     @classmethod
     def resolve_scene_reference(cls, value):
-        if isinstance(value, dict) and isinstance(value.get("scene_ref"), str):
-            value = dict(value)
+        if not isinstance(value, dict):
+            return value
+        value = dict(value)
+        if isinstance(value.get("attack_input_ref"), str):
+            plan = load_tool_result(value["attack_input_ref"], "edit_planner")
+            base = plan.get("attack_input")
+            if not isinstance(base, dict):
+                raise ValueError("Referenced edit_planner result has no attack_input object")
+            value = {**base, **{k: v for k, v in value.items() if v is not None}}
+        if isinstance(value.get("scene_ref"), str):
             result = load_tool_result(value["scene_ref"], "video_retriever")
             if not isinstance(result.get("scene_ref"), dict):
                 raise ValueError("Referenced video_retriever result has no scene_ref object")
