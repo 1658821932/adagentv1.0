@@ -48,6 +48,8 @@ class TrajScoringHeadRL(nn.Module):
             entropy=1.0
         ),
         hard_case_no_imi=False,
+        lwf_da_weight=0.0,
+        lwf_imi_weight=0.0,
         **kwargs):
         super().__init__()
         self._num_poses = num_poses
@@ -70,6 +72,8 @@ class TrajScoringHeadRL(nn.Module):
         self.importance_sampling = importance_sampling
         self.orig_IL = orig_IL
         self.hard_case_no_imi = hard_case_no_imi
+        self.lwf_da_weight = float(lwf_da_weight)
+        self.lwf_imi_weight = float(lwf_imi_weight)
 
         if not self.reward_shaping:
             self.heads = nn.ModuleDict({
@@ -344,8 +348,8 @@ class TrajScoringHeadRL(nn.Module):
                 self.compute_RL_loss(result, gt_pdm_score)
             )
         import os as _os
-        _lwf_da_w = float(_os.environ.get("WE_LWF_DA_WEIGHT", "0.0"))
-        _lwf_imi_w = float(_os.environ.get("WE_LWF_IMI_WEIGHT", "0.0"))
+        _lwf_da_w = float(_os.environ.get("WE_LWF_DA_WEIGHT", str(self.lwf_da_weight)))
+        _lwf_imi_w = float(_os.environ.get("WE_LWF_IMI_WEIGHT", str(self.lwf_imi_weight)))
         if _lwf_da_w > 0.0 and "orig_da" in result:
             loss_dict["loss.lwf_da"] = _lwf_da_w * torch.mean(
                 F.binary_cross_entropy(

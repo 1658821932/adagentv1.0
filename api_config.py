@@ -5,6 +5,20 @@ import os
 from pathlib import Path
 import re
 import shlex
+import threading
+
+_KEY_RR_LOCK = threading.Lock()
+_KEY_RR_IDX: dict[str, int] = {}
+
+
+def _pick_api_key(env_name: str, raw_value: str) -> str:
+    keys = [k.strip() for k in raw_value.split(",") if k.strip()]
+    if len(keys) <= 1:
+        return keys[0] if keys else ""
+    with _KEY_RR_LOCK:
+        idx = _KEY_RR_IDX.get(env_name, 0)
+        _KEY_RR_IDX[env_name] = (idx + 1) % len(keys)
+        return keys[idx]
 from urllib.parse import urlsplit
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -77,7 +91,7 @@ def get_profile(name="kimi", *, require_key=False, environ=None):
         key = environ.get(result["api_key_env"])
         if not key:
             raise RuntimeError(result["api_key_env"] + " is required for API profile " + name)
-        result["api_key"] = key
+        result["api_key"] = _pick_api_key(result["api_key_env"], key)
     return result
 
 

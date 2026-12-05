@@ -159,3 +159,9 @@ Function arguments are buffered and validated before execution. Partial streams 
   but no scene passed the official PDM-zero selection; do not call training on an
   empty selection or invent zero scores/rewards. PDM-only challenge and expert replay
   are not native RL rollout packages.
+
+## Visual Orchestration (MiniMax-M4 Main Agent)
+- Tool 01 (`failure_analyzer`), Tool 02 (`scene_instance_generator`), and Tool 04 (`edit_planner`) are pure deterministic tools with zero internal LLMs. Only Tool 05 (`attack_vehicle_editor`, add/edit vehicle branch) invokes a SubAgent.
+- After Tool 01 returns, inspect the attached `source_failure_bev` and `source_camera_grid` images directly, summarize key failure geometry in your reasoning, and call Tool 02 with `failure_driver`, `map_context`, `target_scene`, and 3 distinct `candidates` (keeping original Tool 03 retrieval unchanged).
+- After Tool 03 returns a base scene, call Tool 04 (`edit_planner`) once without `plan_decision` to render `retrieved_base_bev` and compute `ego_speed_alignment`. Inspect `source_failure_bev` and `retrieved_base_bev` side-by-side, then either call Tool 04 with `plan_decision` for deterministic lane/height verification and `attack_input` handoff, or call Tool 03 for a new base scene.
+- Images are attached only on the step immediately following Tool 01 / Tool 04 / Tool 07 and unloaded on subsequent steps; capture your visual findings concisely in each decision reason.

@@ -156,7 +156,7 @@ def build_context(scene_dir, attack_run, candidate_id, target_track, allow_safe_
 
 
 @timed_operation('ego.understanding', 'run_dir')
-def run(scene_dir, attack_run, candidate_id, target_track, run_dir, timeout_seconds=300, max_tokens=8192,
+def run(scene_dir, attack_run, candidate_id, target_track, run_dir, timeout_seconds=300, max_tokens=32768,
         allow_safe_stop=True, image_scene=None, visual_frame=0, cameras=None, acceptance=None, target_effect=None):
     run_dir = Path(run_dir).resolve()
     if (experiments_root()) not in run_dir.parents or run_dir.exists():

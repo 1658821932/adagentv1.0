@@ -79,6 +79,11 @@ class Input(ToolModel):
     )
     vehicle_catalog_class: Literal["car", "bus", "truck"] | None = Field(
         default=None, description="Set only when the user explicitly requires this added-vehicle class.")
+    plan_decision: PlanDecision | None = Field(
+        default=None,
+        description="Omit on first call to render retrieved BEV and ego_speed_alignment for Main Agent visual inspection; "
+                    "supply after inspecting both BEVs to run hard lane/height geometry checks and build Tool 05 attack_input.",
+    )
     vehicle: VehicleAsset | None = Field(
         default=None,
         description="Optional explicit vehicle asset override; otherwise the editor selects native-size catalog assets.",
@@ -141,6 +146,18 @@ class AdaptedPlan(ToolModel):
         description="1..3 attack start plans (start_xy, rationale) read directly from Figure 2 E0-relative grid.",
     )
     ego_input_edit_strategy: NonEmptyStr | None = None
+
+
+class PlanDecision(ToolModel):
+    suitability: Literal["ready", "unsuitable"]
+    reasons: list[NonEmptyStr] = Field(min_length=1)
+    checks: Checks
+    target_window_s: list[float] | None = Field(default=None, min_length=2, max_length=2)
+    adapted_plan: AdaptedPlan | None = None
+    retrieval_suggestion: NonEmptyStr | None = None
+
+
+Input.model_rebuild()
 
 
 class Output(ToolModel):

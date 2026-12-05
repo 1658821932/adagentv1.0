@@ -27,6 +27,7 @@ class Output(OutputModel):
     map_location: str | None = Field(default=None, description="nuPlan map name for this scene.")
     evidence_dir: str = Field(default="", description="Directory holding evidence artifacts for this analysis.")
     bev_image: str = Field(default="", description="Path to the rendered BEV overview PNG.")
+    camera_grid_image: str = Field(default="", description="Path to the 8-camera pre-violation contact sheet JPG.")
     failure: dict[str, Any] = Field(
         description="Failure verdict and script: outcome (collision / road_departure), "
                     "failure_driver (collision_with_vehicle / collision_non_vehicle / "

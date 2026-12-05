@@ -216,7 +216,7 @@ def attack_output(arguments, output_dir):
             atomic_json(output_dir/'attack-reuse.json', dict(status='recompute', reason=reuse_reason, source=str(candidate_dir)))
             raise ValueError('Requested attack checkpoint is incompatible: '+reuse_reason) from exc
     result = run_attack(scene, attack_dir, arguments['instruction'], assets, constraints,
-        timeout_seconds=min(300, arguments['timeout']), max_tokens=16384,
+        timeout_seconds=min(300, arguments['timeout']), max_tokens=32768,
         max_turns=SETTINGS['defaults']['attack_max_turns'], required_operation=required_operation,
         required_track=arguments.get('target_track'), continue_from=continue_from)
     while result.get('status') == 'continued_in_object_revision':
@@ -313,7 +313,7 @@ def ego_output(arguments, output_dir):
                 understanding_binding = stage_binding('defense_understanding', arguments, acceptance, count, foci_count, output_dir)
                 run_understanding(scene, attack_run_dir/'trajectory_editing', attack['selected_candidate_id'],
                     target_track, understanding_dir, timeout_seconds=min(300, arguments['timeout']),
-                    max_tokens=16384, acceptance=acceptance, visual_frame=visual_frame,
+                    max_tokens=32768, acceptance=acceptance, visual_frame=visual_frame,
                     target_effect=arguments['target_effect'],
                     image_scene=(attack.get('source_scene_ref') or {}).get('sample_root'))
                 if json.loads((understanding_dir/'summary.json').read_text()).get('status') == 'completed':
@@ -369,7 +369,7 @@ def ego_output(arguments, output_dir):
         dict(timeout_seconds=min(300, arguments['timeout']), max_turns=SETTINGS['defaults']['defense_max_turns'],
             max_edit_candidates=(SETTINGS['defaults']['defense_max_edit_candidates']
                 if arguments.get('max_edit_candidates') is None else arguments['max_edit_candidates']),
-            max_inspections=SETTINGS['defaults']['defense_max_inspections'], max_tokens=16384,
+            max_inspections=SETTINGS['defaults']['defense_max_inspections'], max_tokens=32768,
             target_track=target_track, conflict_brief=understanding_dir,controlled_generation=True,
             target_effect=arguments['target_effect'],foci_enabled=arguments['use_foci']), defense_dir)
     if defense.get('status') != 'reference_candidate_submitted':

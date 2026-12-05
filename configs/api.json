@@ -1,5 +1,5 @@
 {
-  "active_profile": "ds_flash",
+  "active_profile": "minimax_m4",
   "retrieval": {
     "api_key_env": "DASHSCOPE_API_KEY",
     "embedding_url": "https://dashscope.aliyuncs.com/api/v1/services/embeddings/multimodal-embedding/multimodal-embedding",
@@ -53,9 +53,9 @@
     "tool_choice_policy": "auto"
   },
   "tool_profiles": {
-    "failure_analyzer": "kimi",
-    "edit_planner": "kimi",
-    "attack_editor": "kimi"
+    "failure_analyzer": "minimax_m4",
+    "edit_planner": "minimax_m4",
+    "attack_editor": "minimax_m4"
   },
   "reasoning_effort": "medium",
   "tool_efforts": {
@@ -91,6 +91,18 @@
     "api_key_env": "GPT_API_KEY",
     "timeout": 300,
     "max_tokens": 65536,
+    "request_dialect": "openai",
+    "thinking_mode": "enabled",
+    "reasoning_effort": "medium",
+    "tool_choice_policy": "auto"
+  },
+  "minimax_m4": {
+    "base_url": "https://apicz.boyuerichdata.com/v1",
+    "model": "MiniMax-M4",
+    "api_key_env": "MINIMAX_M4_API_KEY",
+    "timeout": 300,
+    "max_tokens": 65536,
+    "image_tool_choice": "auto",
     "request_dialect": "openai",
     "thinking_mode": "enabled",
     "reasoning_effort": "medium",

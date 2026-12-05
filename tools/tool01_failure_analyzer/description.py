@@ -4,17 +4,17 @@ from .schemas import Input, Output
 
 DESCRIPTION = make_description(
     name="failure_analyzer",
-    description="分析单个闭环仿真失败场景：程序提取官方指标、物理运动学与高清 BEV，BEV VLM 判定最小道路形态与唯一目标车剧本，8 相机可选补充环境。",
-    when_to_use="分析已有 WorldEngine 闭环仿真中的单个失败场景。",
+    description="纯程序提取单个闭环仿真失败场景的官方指标、物理运动学，并导出原失败高清 BEV 与违规前八相机拼图（0 模型调用），供主 Agent 亲自看图诊断。",
+    when_to_use="分析已有 WorldEngine 闭环仿真中的单个失败场景，获取数值与双图证据。",
     input_model=Input,
     output_model=Output,
     handoff={
         "input": "同时提供 simulation 和 token：前者选择仿真批次，后者选择其中场景。",
-        "output": "返回 violation_step、bev_image、failure（含 outcome、failure_driver、target_track、target_class、map_context 及剧本）、kinematics（自车/目标车物理量与轨迹文件）、environment 和 verification。",
+        "output": "返回 violation_step、bev_image、camera_grid_image、failure（outcome / nearby_tracks）、kinematics 和 environment；主 Agent 看完双图后直接调用 scene_instance_generator (Tool 02)。",
     },
     rules=[
-        "token 使用用户提供或 policy_runner→failure_case_filter 获得的仿真场景 ID，支持短 ID 或完整 ID；不使用视频检索 scene_ref。",
-        "同一场景可能有多次仿真，必须指定 simulation；使用 '<experiment>/<batch>'、唯一批次名或归档绝对路径。",
-        "调用期间不要重复启动；官方指标与物理测量不可被视觉模型改写。",
+        "token 使用仿真场景 ID（短 ID 或完整 ID），不使用视频检索 scene_ref。",
+        "必须指定 simulation（'<experiment>/<batch>'、唯一批次名或归档绝对路径）。",
+        "Tool 01 为纯程序取证，不调用任何模型；缺图或数据异常会直接报错。",
     ],
 )

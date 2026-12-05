@@ -15,7 +15,7 @@ from mcp_servers.worldengine_failure_analysis.adapter.service import WfaError, f
 
 from . import evidence
 from .schemas import Output
-from .visual_check import VisualCheckError, check as visual_check, check_bev
+from .visual_check import VisualCheckError, export_bev, export_camera_grid
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_TIMEOUT_S = 300.0
@@ -98,11 +98,11 @@ def analyze(input_data: dict[str, Any], run_dir) -> dict[str, Any]:
     evidence.write_manifest(run_dir, stage="bev", resolved_token=facts["token"],
                             simulation=facts.get("simulation_record"))
     try:
-        bev = check_bev(facts, run_dir=run_dir)
+        bev = export_bev(facts, run_dir=run_dir)
     except (VisualCheckError, OSError, ValueError) as error:
         stage = getattr(error, "stage", "bev")
         evidence.write_manifest(run_dir, status="failed", stage=stage, error=str(error))
-        return _failure("bev_check_error", run_dir, stage, str(error))
+        return _failure("bev_export_error", run_dir, stage, str(error))
 
     target_v = bev["selected_vehicle"]
     other_kin = None
@@ -131,12 +131,11 @@ def analyze(input_data: dict[str, Any], run_dir) -> dict[str, Any]:
     evidence.write_manifest(run_dir, stage="images", resolved_token=facts["token"],
                             simulation=facts.get("simulation_record"))
     try:
-        visual = visual_check(facts["archive"], facts["token"].split("-")[-1], facts, run_dir=run_dir)
+        cam = export_camera_grid(facts["archive"], facts["token"].split("-")[-1], facts, run_dir=run_dir)
     except (VisualCheckError, OSError, ValueError) as error:
         stage = getattr(error, "stage", "images")
-        evidence.write_manifest(run_dir, stage="environment_optional", optional_error=str(error))
-        visual = {"sample_frames": [], "notes": [f"可选环境补充失败（{stage}）：{error}"],
-                  "weather": "unknown", "extra": ""}
+        evidence.write_manifest(run_dir, status="failed", stage=stage, error=str(error))
+        return _failure("camera_grid_error", run_dir, stage, str(error))
 
     evidence.write_manifest(run_dir, status="success", stage="done", finished_at=evidence.stamp())
     return {
@@ -149,15 +148,12 @@ def analyze(input_data: dict[str, Any], run_dir) -> dict[str, Any]:
             "map_location": facts["map_location"],
             "evidence_dir": str(run_dir),
             "bev_image": bev["bev_image"],
+            "camera_grid_image": cam["camera_grid_image"],
             "failure": {
                 "outcome": facts["outcome"],
-                "failure_driver": bev["failure_driver"],
                 "target_track": target_v["track"] if target_v else None,
                 "target_class": _target_class(target_v),
-                "map_context": bev["map_context"],
-                "ego_behavior": bev["ego_behavior"],
-                "other_behavior": bev["other_behavior"],
-                "summary": bev["summary"],
+                "nearby_tracks": [v["track"] for v in bev["nearby_vehicles"]],
             },
             "kinematics": {
                 "ego": facts["ego_kinematics"],
@@ -166,12 +162,10 @@ def analyze(input_data: dict[str, Any], run_dir) -> dict[str, Any]:
             },
             "environment": {
                 "time": facts["environment"]["time"],
-                "weather": visual["weather"],
-                "extra": visual["extra"],
             },
             "verification": {
-                "sample_frames": visual["sample_frames"],
-                "notes": list(visual["notes"]),
+                "sample_frames": cam["sample_frames"],
+                "notes": [],
             },
         },
     }

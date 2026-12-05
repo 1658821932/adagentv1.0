@@ -1,11 +1,47 @@
 """Native function-call planning; business execution remains in ToolExecutor."""
+import base64
 import json
+import mimetypes
 from pathlib import Path
 from importlib import import_module
 from agent.llm_client import LLMClient
 from agent.schemas import validate_decision
 from agent.tool_descriptions import get_tool_descriptions, get_function_tools
 from mcp_servers.runtime import trace_context
+
+
+def _collect_step_images(state):
+    """Return [(label, Path)] strictly for the latest successful T01/T04/T06 step; fail fast if missing."""
+    history = state.get("history") or []
+    last_tool = next((e for e in reversed(history) if e.get("tool") and isinstance(e.get("result"), dict)), None)
+    if not last_tool or last_tool["result"].get("status") != "success":
+        return []
+    tool = last_tool["tool"]
+    payload = last_tool["result"].get("result") or {}
+    specs = []
+    if tool == "failure_analyzer":
+        specs = [("source_failure_bev", payload.get("bev_image")), ("source_camera_grid", payload.get("camera_grid_image"))]
+    elif tool == "edit_planner":
+        ev = payload.get("evidence") or {}
+        specs = [("source_failure_bev", ev.get("source_bev_image")), ("retrieved_base_bev", payload.get("retrieved_bev_image") or ev.get("retrieved_bev_image"))]
+    elif tool == "failure_case_filter":
+        specs = [("rollout_bev", payload.get("rollout_bev_image")), ("edited_keyframes", payload.get("keyframe_grid_image"))]
+    images = []
+    for label, raw in specs:
+        if not raw:
+            continue
+        p = Path(raw)
+        if not p.is_file():
+            raise FileNotFoundError(f"Missing required vision image for {tool}.{label}: {p}")
+        images.append((label, p))
+    return images
+
+
+def _encode_image_part(path: Path) -> dict:
+    mime = mimetypes.guess_type(path.name)[0] or "image/png"
+    b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+    return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}
+
 
 class Orchestrator:
     def __init__(self, llm_client=None, decision_correction_attempts=1):
@@ -24,11 +60,16 @@ class Orchestrator:
 
     def _build_prompt(self, task, state):
         prompt = Path(__file__).with_name("prompt.md").read_text().strip()
-        return [
-            {"role":"system","content":prompt},
-            {"role":"user","content":json.dumps(
-                {"task":task,"current_state":{k:v for k,v in state.items() if k!="task"}},ensure_ascii=False,separators=(",",":"))},
-        ]
+        text = json.dumps(
+            {"task":task,"current_state":{k:v for k,v in state.items() if k!="task"}},ensure_ascii=False,separators=(",",":"))
+        images = _collect_step_images(state)
+        if not images:
+            return [{"role":"system","content":prompt},{"role":"user","content":text}]
+        parts = [{"type":"text","text":text}]
+        for label, img_path in images:
+            parts.append({"type":"text","text":f"[Visual Evidence: {label}]"})
+            parts.append(_encode_image_part(img_path))
+        return [{"role":"system","content":prompt},{"role":"user","content":parts}]
 
     def _parse_and_validate(self, response):
         message = response["message"]

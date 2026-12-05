@@ -1,7 +1,6 @@
 """Tool 04: Dual-BEV imitation planner with 3DGS recorded-trajectory constraint and zero fallback."""
 from __future__ import annotations
 
-import base64
 import json
 import math
 import subprocess
@@ -11,8 +10,6 @@ from time import perf_counter
 from uuid import uuid4
 
 from mcp_servers.scene_editing.adapter.schemas import AttackInput
-from tools.llm_runtime import parse_json_object, validation_details
-from tools.tool01_failure_analyzer.visual_check import _yaw_text
 from common.baseline_sim import read_baseline_pdm_score, resolve_baseline_frames_path
 from common.scene_pool import get_pdm_failure_threshold
 from .schemas import Input, Output
@@ -64,158 +61,6 @@ def _render_retrieved_bev(frames_path: Path, run_dir: Path, sample_root: Path | 
     if payload.get("status") != "ok":
         return {"ok": False, "reason": str(payload.get("reason") or "retrieved BEV rendering failed")}
     return {"ok": True, **payload}
-
-
-def _data_url(path: Path) -> str:
-    return "data:image/png;base64," + base64.b64encode(path.read_bytes()).decode("ascii")
-
-
-def _lane_pose_text(lat_m, yaw_deg) -> str:
-    parts = []
-    if isinstance(lat_m, (int, float)):
-        parts.append("车道居中" if abs(lat_m) < 0.35 else (f"靠左{abs(lat_m):.1f}m" if lat_m > 0 else f"靠右{abs(lat_m):.1f}m"))
-    if isinstance(yaw_deg, (int, float)):
-        ay = abs(float(yaw_deg))
-        if ay < 2.0:
-            parts.append("顺车道平行")
-        elif ay < 5.0:
-            parts.append(f"车头微左歪{ay:.1f}°" if yaw_deg > 0 else f"车头微右歪{ay:.1f}°")
-        else:
-            parts.append(f"车头左歪{ay:.1f}°" if yaw_deg > 0 else f"车头右歪{ay:.1f}°")
-    return "/".join(parts)
-
-
-def _build_dual_bev_prompt(data: Input, rendered: dict, ego_traj_source: str = "policy_simulation") -> str:
-    scenario = data.scenario_result
-    cand = data.candidate
-    fc = scenario.failure_context
-    kin = scenario.kinematics
-    ek1 = kin["ego"]
-    ok1 = kin.get("other")
-    ek2 = rendered["ego_kinematics"]
-
-    _e1s = _lane_pose_text(ek1.get("lane_lat_start_m"), ek1.get("lane_yaw_start_deg"))
-    _e1v = _lane_pose_text(ek1.get("lane_lat_violation_m"), ek1.get("lane_yaw_violation_deg"))
-    _e1_lane = f"，相对车道中心线：起步{_e1s}→违规帧{_e1v}" if (_e1s and _e1v) else ""
-    ego1_txt = (
-        f"速度{ek1['speed_start_mps']:.1f}→{ek1['speed_violation_mps']:.1f}m/s，"
-        f"位移{ek1['displacement_m']:.1f}m，全程{_yaw_text(ek1['yaw_change_deg'])}，"
-        f"末段1秒{_yaw_text(ek1.get('tail_yaw_deg', 0.0))}{_e1_lane}"
-    )
-    if isinstance(ok1, dict):
-        _rel_parts = []
-        for _lbl, _lk, _rk in (("起步", "rel_lon_at_start_m", "rel_lat_at_start_m"), ("违规帧", "rel_lon_at_violation_m", "rel_lat_at_violation_m")):
-            _lo, _la = ok1.get(_lk), ok1.get(_rk)
-            if isinstance(_lo, (int, float)) and isinstance(_la, (int, float)):
-                _fb = f"前{abs(_lo):.1f}m" if _lo >= 0 else f"后{abs(_lo):.1f}m"
-                _lr = "居中" if abs(_la) < 0.35 else (f"偏左{abs(_la):.1f}m" if _la > 0 else f"偏右{abs(_la):.1f}m")
-                _rel_parts.append(f"{_lbl}{_fb}{_lr}")
-        _o1s = _lane_pose_text(ok1.get("lane_lat_start_m"), ok1.get("lane_yaw_start_deg"))
-        _o1v = _lane_pose_text(ok1.get("lane_lat_violation_m"), ok1.get("lane_yaw_violation_deg"))
-        _o1_lane = (f"，相对车道中心线：{_o1s}" if _o1s == _o1v else f"，相对车道中心线：起步{_o1s}→违规帧{_o1v}") if (_o1s and _o1v) else ""
-        _ry = ok1.get("relative_heading_at_violation_deg")
-        _ry_txt = f"、相对航向{float(_ry):+.1f}°" if isinstance(_ry, (int, float)) else ""
-        _rel_note = ("，相对自车：" + "→".join(_rel_parts) + _ry_txt) if _rel_parts else (f"，相对自车：相对航向{float(_ry):+.1f}°" if isinstance(_ry, (int, float)) else "")
-        oth1_txt = (
-            f"长{ok1['size_m'][0]:.1f}m，{'静止' if ok1.get('is_stationary') else ''}"
-            + ("" if ok1.get("is_stationary") else (
-                f"速度{ok1['speed_start_mps']:.1f}→{ok1['speed_violation_mps']:.1f}m/s，"
-                f"全程{_yaw_text(ok1['yaw_change_deg'])}，末段1秒{_yaw_text(ok1.get('tail_yaw_deg', 0.0))}"
-            ))
-            + _o1_lane + _rel_note
-        )
-    else:
-        oth1_txt = "无目标车（单车/无车失败）"
-
-    ego2_label = "当前策略闭环仿真轨迹" if ego_traj_source == "policy_simulation" else "原采集回放轨迹"
-    ego2_txt = (
-        f"0..{rendered['eval_duration_s']}s（共 {rendered['eval_frames']} 帧，{ego2_label}）："
-        f"速度{ek2['speed_start_mps']:.1f}→{ek2['speed_violation_mps']:.1f}m/s，"
-        f"位移{ek2['displacement_m']:.1f}m，全程{_yaw_text(ek2['yaw_change_deg'])}，"
-        f"末段1秒{_yaw_text(ek2.get('tail_yaw_deg', 0.0))}"
-    )
-    ahead = rendered.get("nearby_vehicles") or []
-    behind_cnt = int(rendered.get("behind_only_count") or 0)
-    if ahead:
-        actor_lines = []
-        for v in ahead[:6]:
-            vk = v.get("kinematics") or {}
-            sz = v.get("size_m") or [4.5, 2.0, 1.6]
-            v0, v1 = vk.get("speed_start_mps", 0.0), vk.get("speed_violation_mps", 0.0)
-            mtxt = "静止" if vk.get("is_stationary") else f"速度{v0:.1f}→{v1:.1f}m/s"
-            actor_lines.append(f"  - {v['vehicle']} (track={v['track'][:8]}): 长{sz[0]:.1f}m，最近间距{v['min_distance_m']}m，{mtxt}")
-        actors2_txt = "\n" + "\n".join(actor_lines) + (f"\n  （另有{behind_cnt}辆车位于起点后方，不占前方车道）" if behind_cnt else "")
-    else:
-        actors2_txt = f"无（0辆；另有{behind_cnt}辆车均位于自车起点后方，不占用前方及对向车道）"
-
-    asset_txt = "null（不新增车辆）"
-    if cand.asset_requirement is not None:
-        asset_txt = json.dumps({
-            "reference_asset": cand.asset_requirement.model_dump(mode="json"),
-            "explicit_vehicle_class": data.vehicle_catalog_class,
-            "scope": "参考车型和尺寸用于理解原场景；仅显式车型是约束。实际资产由工具⑤根据道路校验选择。",
-        }, ensure_ascii=False)
-    return (
-        "你是自动驾驶对抗场景编辑规划员（Tool04）。你会同时收到两张同款配色的 BEV 图：\n"
-        "- 【图1：原危险失败场景仿真 BEV】（亮品红为前 1.5s 历史段，橙色为 1.5s 后闭环仿真轨迹，亮红粗框为首次违规帧，蓝色为原场景他车；车身每 2 帧抽样绘制、不标文字标号，黑色箭头指示车头方向）。\n"
-        f"- 【图2：新检索到的底场景标准16帧 BEV（0–7.5s）】（亮品红为前 1.5s 可编辑历史输入段，橙色为 1.5–7.5s {ego2_label}，蓝色为前方/侧方既有车辆，车身每 2 帧抽样绘制、不标文字标号，黑色箭头指示车头方向；淡绿色半透明区域为 3DGS 有效重建路面覆盖区；**亮青色高亮实线（带深青方向箭头）为已校验有有效路面高程的可行驶车道中心线（箭头指示合法行驶方向）**，新增攻击车起点 S1/S2/S3 必须直接落在亮青色线上）。\n\n"
-        "请对照图1的危险交互核心意图，评估图2是否大致符合该类危险场景的道路、车道与空间条件，并在图2上给出适配规划（不要求道路几何、曲率或速度曲线与图1完全一致，符合大致场景意图并可合理构造同类危险交互即可）。\n\n"
-        "【原失败场景信息（图1）】\n"
-        f"- 失败类型：{fc.outcome} / {fc.failure_driver}，最小道路形态：{fc.map_context}\n"
-        f"- 目标场景：{scenario.target_scene}\n"
-        f"- 原自车运动：{ego1_txt}\n"
-        f"- 原目标车运动：{oth1_txt}\n\n"
-        f"【待执行的候选方案（{cand.candidate_id}）】\n"
-        f"- 底视频要求：{cand.base_video_requirement}\n"
-        f"- 资产需求：{asset_txt}\n"
-        f"- 粗攻击策略：{cand.attack_edit_strategy}\n"
-        f"- 粗自车调整：{cand.ego_input_edit_strategy}\n\n"
-        f"【新检索真实底场景信息（图2：{data.scene_ref.scene_token}）】\n"
-        f"- 源场景总帧数：{rendered['frame_count']} 帧；标准评测窗：0..{rendered['eval_duration_s']}s（共 {rendered['eval_frames']} 帧，2Hz）\n"
-        f"- 新场景自车运动：{ego2_txt}\n"
-        "- 图2坐标网格：以自车起点(t=0)为(0,0)，主网格10m，虚线网格5m，请直接从图2网格读取坐标。\n"
-        f"- 自车前方及对向区域既有车辆：{actors2_txt}\n\n"
-        "【输出 JSON 格式（严格只含以下字段）】\n"
-        "{\n"
-        "  \"suitability\": \"ready | unsuitable\",\n"
-        "  \"checks\": {\"road\": \"pass | fail\", \"lanes\": \"pass | fail\", \"space\": \"pass | fail\"},\n"
-        "  \"reasons\": [\"对照图1与图2的具体判断依据\"],\n"
-        "  \"target_window_s\": [3.0, 5.5],\n"
-        "  \"target_vehicle_id\": \"若编辑既有车，从上方既有车辆列表中填写对应编号如V1，否则填null\",\n"
-        "  \"adapted_plan\": {\n"
-        "    \"conflict_role\": \"oncoming | crossing | adjacent_cut_in | lead_vehicle | stationary\",\n"
-        "    \"attack_edit_strategy\": \"针对图2具体帧段与车道位置，如何模仿图1放置并控制目标车（单车/unsuitable时填null）\",\n"
-        "    \"attack_plans\": [\n"
-        "      {\"start_xy\": [x1, y1], \"rationale\": \"方案1：与图1同源来车支路青色中心线上的近段起点\"},\n"
-        "      {\"start_xy\": [x2, y2], \"rationale\": \"方案2：与图1同源来车支路青色中心线上的中段起点\"},\n"
-        "      {\"start_xy\": [x3, y3], \"rationale\": \"方案3：与图1同源来车支路青色中心线上的远段起点\"}\n"
-        "    ],\n"
-        "    \"ego_input_edit_strategy\": \"可选定性备注：仅作参考（是否实际编辑自车前1.5s由工具5自行决定；无需说明或unsuitable时填null）\"\n"
-        "  },\n"
-        "  \"retrieval_suggestion\": \"若unsuitable，给出新的精简检索词（≤48字，禁用编辑词）；若ready填null\"\n"
-        "}\n\n"
-        "【硬约束】\n0. 严格可编辑性门槛（先判有无对应车道，严禁硬凑）：先对照图1所需的交互车道关系（例如无物理隔离的对向相邻车道、同向相邻车道、路口可汇入支路等），核查图2自车未来轨迹（橙色 1.5–7.5s 段）附近是否真实存在对应角色的亮青色车道（深青箭头方向吻合，且与自车之间没有白色导流岛/中央隔离带物理隔断）。若图2根本缺少该类交互车道（例如需要对向相邻车道，但图2自车行驶在被导流岛隔开的单向匝道或纯同向多车道上），必须直接判 suitability=\"unsuitable\" 并给出新的 retrieval_suggestion 换底场景，严禁硬把起点塞到后方同向车道或无关支路！\n"
-        "1. 3DGS 高斯重建轨迹约束：图2的高斯点云围绕底场景自车轨迹重建，自车只允许沿原路线微调速度或小幅横向偏移，绝不允许改道去未采集的支路。只要图2自车轨迹段（亮品红+橙色）大致契合图1的核心交互场景（允许曲率、速度或周边路网细节不同）即可判 ready；仅当道路形态/方向根本不符、自车处于被白色隔离带/导流岛物理隔开的单向专用匝道导致目标车无法自然切入交互、或无空间构造冲突时，才判 unsuitable。\n"
-        "2. 操作与空间一致性：若候选带 asset_requirement（新增车辆），图2冲突区及上游接近车道在预期交互时段内必须空旷无前方/对向阻挡车（起点后方无关车不影响前方空间）；若候选为编辑既有车辆，必须从上方既有车辆列表中选中真实存在的 V1..Vn 填入 target_vehicle_id（图2画面本身不标车号，请结合列表与位置对应）。\n"
-        "3. 先从图1确认目标车与自车的冲突角色 conflict_role：对向来车 oncoming、路口横穿 crossing、同向邻道切入 adjacent_cut_in、同车道前车 lead_vehicle、静止障碍 stationary。单车场景填 null。"
-        "在图2沿对应车道箭头追踪合法流向，确认该流向能构成同类交互：对向来车要沿车道向自车驶来，横穿车要沿车道进入交汇区，同向切入车要从邻道接近，同车道前车沿自车行驶方向行驶。"
-        "给出定性编辑思路，有目标车时独立读出 3 个起点，每组只写 start_xy 和 rationale，说明合法流向如何构成该交互。具体相遇点、速度和切入幅度由工具5求解，保持自然的浅度压线。\n"
-        "4. 逐点读图（严禁等差数列外推）：每个 start_xy 必须独立盯着图2的 5m/10m 网格读取！所有 start_xy 必须**直接落在图2的亮青色实线上**（亮青色线即已有有效路面高程的合法车道中心线，深青箭头表示行驶方向），严禁落到没有青色高亮覆盖的空白/远端无高程段或浅灰马路外；3 个起点沿来车方向依次布置在近/中/远上游段（彼此拉开间距，且距自车初始位置（亮品红前 1.5s 段）至少 8m 以上）。\n"
-        "5. 若判 ready，checks 三项必须全为 pass，有目标车时 target_window_s 给出参考冲突时段（建议落在 [3.0, 7.5] 秒内，留足接管后反应时间；该字段仅作定性参考，不锁死工具5的求解窗口）；若判 unsuitable，adapted_plan、target_window_s、target_vehicle_id 必须为 null。"
-    )
-
-
-def _ego_anchors_text(frames_path: Path, eval_frames: int) -> str:
-    try:
-        frames = json.loads(frames_path.read_text())[:eval_frames]
-        ox, oy = float(frames[0]["ego2global"][0][3]), float(frames[0]["ego2global"][1][3])
-        picks = [i for i in (0, 3, 6, 9, 12, eval_frames - 1) if 0 <= i < len(frames)]
-        return ", ".join(
-            f"E{i}=({frames[i]['ego2global'][0][3] - ox:.1f}, {frames[i]['ego2global'][1][3] - oy:.1f})"
-            for i in dict.fromkeys(picks)
-        )
-    except Exception:
-        return "未知"
 
 
 def _map_xy_to_local(frames_path: Path, xy: list[float] | None) -> list[float] | None:
@@ -620,219 +465,115 @@ def _build_attack_input(data: Input, rendered: dict, decision: dict) -> dict | N
     return AttackInput.model_validate(request).model_dump(mode="json")
 
 
-def _parse_vlm_decision(raw: str, single_vehicle: bool) -> dict:
-    answer = parse_json_object(raw)
-    required = {"suitability", "checks", "reasons", "target_window_s", "target_vehicle_id", "adapted_plan", "retrieval_suggestion"}
-    if not isinstance(answer, dict) or set(answer) != required:
-        raise ValueError(f"Dual-BEV VLM response must contain exact keys {sorted(required)}")
-    suit = answer["suitability"]
-    if suit not in ("ready", "unsuitable"):
-        raise ValueError(f"suitability must be ready or unsuitable, got {suit!r}")
-    if suit == "ready":
-        win = answer["target_window_s"]
-        if not single_vehicle:
-            if not (isinstance(win, list) and len(win) == 2 and all(isinstance(x, (int, float)) for x in win)):
-                raise ValueError("ready vehicle-driven plan requires numeric target_window_s=[start, end]")
-            if not (EVAL_WINDOW_S[0] <= float(win[0]) < float(win[1]) <= EVAL_WINDOW_S[1]):
-                raise ValueError(f"target_window_s {win} must lie inside {list(EVAL_WINDOW_S)}")
-            answer["target_window_s"] = [round(float(win[0]), 2), round(float(win[1]), 2)]
-        else:
-            answer["target_window_s"] = None
-            if isinstance(answer.get("adapted_plan"), dict):
-                answer["adapted_plan"]["conflict_role"] = None
-                answer["adapted_plan"]["attack_edit_strategy"] = None
-                answer["adapted_plan"]["attack_plans"] = None
-    else:
-        answer["adapted_plan"] = None
-        answer["target_window_s"] = None
-        answer["target_vehicle_id"] = None
-    return answer
-
-
-def _evaluate_one(data: Input, run_dir: Path, llm_client=None) -> tuple[dict, str]:
+def _evaluate_one(data: Input, run_dir: Path) -> tuple[dict, str]:
     ref = data.scene_ref
-    missing = []
     if data.retrieval_result.mode == "mock":
-        missing.append("Mock retrieval does not establish a real source scene")
+        raise ValueError("Mock retrieval does not establish a real source scene")
     frames_path = Path(ref.frames_path).expanduser()
-    if not frames_path.is_file():
-        missing.append(f"Missing scene annotations: {frames_path}")
-    if not Path(ref.cameras_path).expanduser().is_file():
-        missing.append(f"Missing camera metadata: {ref.cameras_path}")
+    cameras_path = Path(ref.cameras_path).expanduser()
     source_bev = Path(str(data.scenario_result.source_bev_image or ""))
-    if not source_bev.is_file():
-        missing.append(f"Missing Tool01 source BEV image: {data.scenario_result.source_bev_image!r}")
-    if missing:
-        return ({
-            "suitability": "needs_information",
-            "reasons": missing,
-            "checks": {"road": "unknown", "lanes": "unknown", "space": "unknown"},
-            "target_window_s": None,
-            "adapted_plan": None,
-            "retrieval_suggestion": None,
-            "retrieved_bev_image": None,
-            "attack_input": None,
-            "evidence": {"missing_resources": missing},
-        }, "none")
+    for label, p in (("frames_path", frames_path), ("cameras_path", cameras_path), ("source_bev_image", source_bev)):
+        if not p.is_file():
+            raise FileNotFoundError(f"Missing required {label}: {p}")
 
     baseline_sim_frames = resolve_baseline_frames_path(ref.scene_token)
     planning_frames_path = baseline_sim_frames or frames_path
     ego_traj_source = "policy_simulation" if baseline_sim_frames is not None else "recorded_replay"
     rendered = _render_retrieved_bev(planning_frames_path, run_dir, sample_root=frames_path.parent.parent)
     if not rendered.get("ok"):
-        reason = rendered["reason"]
+        raise RuntimeError(f"BEV render failed: {rendered.get('reason')}")
+
+    single_vehicle = data.scenario_result.failure_context.failure_driver in ("departure_ego_only", "collision_non_vehicle")
+    evidence_dict = {
+        "source_bev_image": str(source_bev),
+        "retrieved_bev_image": rendered["bev_image"],
+        "ego_trajectory_source": ego_traj_source,
+        "baseline_frames_path": str(baseline_sim_frames) if baseline_sim_frames else None,
+        "retrieved_trajectories": rendered["trajectories_path"],
+        "eval_frames": rendered["eval_frames"],
+        "ahead_or_side_vehicle_count": len(rendered.get("nearby_vehicles") or []),
+        "behind_only_vehicle_count": int(rendered.get("behind_only_count") or 0),
+        "ego_speed_alignment": _compute_ego_speed_alignment(data, rendered, planning_frames_path, single_vehicle),
+    }
+
+    # Mode 1: Inspect & render BEVs for Main Agent side-by-side visual planning (0 LLM calls)
+    if data.plan_decision is None:
         return ({
             "suitability": "needs_information",
-            "reasons": [reason],
+            "reasons": ["Visual inspection required: inspect source_failure_bev and retrieved_base_bev side-by-side, then call edit_planner again with plan_decision or call video_retriever for another base scene."],
             "checks": {"road": "unknown", "lanes": "unknown", "space": "unknown"},
             "target_window_s": None,
             "adapted_plan": None,
             "retrieval_suggestion": None,
-            "retrieved_bev_image": None,
+            "retrieved_bev_image": rendered["bev_image"],
             "attack_input": None,
-            "evidence": {"render_error": reason},
-        }, "none")
+            "evidence": evidence_dict,
+        }, "deterministic_inspect")
 
-    from agent.llm_client import LLMClient
-    client = llm_client or LLMClient(component="edit_planner")
-    prompt = _build_dual_bev_prompt(data, rendered, ego_traj_source=ego_traj_source)
-    raw = client.chat([
-        {"role": "system", "content": "只输出一个合法 JSON 对象，不要 Markdown 代码块，不要任何多余解释。"},
-        {"role": "user", "content": [
-            {"type": "text", "text": prompt},
-            {"type": "image_url", "image_url": {"url": _data_url(source_bev)}},
-            {"type": "image_url", "image_url": {"url": _data_url(Path(rendered["bev_image"]))}},
-        ]},
-    ])
-    (run_dir / "vlm_response.txt").write_text(raw if isinstance(raw, str) else "")
-    single_vehicle = data.scenario_result.failure_context.failure_driver in ("departure_ego_only", "collision_non_vehicle")
-    decision = _parse_vlm_decision(raw, single_vehicle)
-
-    self_check_issues = []
-    if decision["suitability"] == "ready" and not single_vehicle and decision.get("adapted_plan"):
-        plan = decision["adapted_plan"]
+    # Mode 2: Deterministic hard geometry validation + Tool 05 attack_input handoff (0 LLM calls)
+    decision = data.plan_decision.model_dump()
+    retrieved_bev_out = rendered["bev_image"]
+    if decision["suitability"] == "ready" and not single_vehicle:
+        plan = decision.get("adapted_plan") or {}
         role = plan.get("conflict_role")
-        for sc_round in range(3):
-            plans = plan.get("attack_plans")
-            if not plans:
-                if data.candidate.asset_requirement is not None:
-                    self_check_issues = ["新增车辆缺少候选起点，无法核验车道流向。"]
-                break
-            if role not in ("oncoming", "crossing", "adjacent_cut_in", "lead_vehicle", "stationary"):
-                self_check_issues = ["缺少有效的冲突角色，无法核验候选起点。"]
-                break
-            self_check_issues, ok_points = _check_attack_plans_geometry(planning_frames_path, plans, rendered, role, scene_dir=frames_path.parent.parent)
-            if not self_check_issues or sc_round == 2:
-                break
-            overlay_name = "self_check_overlay.png" if sc_round == 0 else f"self_check_overlay_r{sc_round + 1}.png"
-            overlay_p = _render_self_check_overlay(planning_frames_path, plans, run_dir / overlay_name, sample_root=frames_path.parent.parent)
-            if overlay_p is None:
-                break
-            ok_line = (
-                "以下点位几何已合格，如无需配合拓扑调整请尽量保持原坐标不要乱改：" + "、".join(ok_points) + "\n"
-                if ok_points else ""
-            )
-            fix_prompt = (
-                "我把原失败场景（图1）和你刚才在图2上画出的 3 个起点（星标 S1/S2/S3）一并发给你对照（附图1为原场景，附图2为标注后的图2）。\n"
-                "几何检查发现以下问题：\n- " + "\n- ".join(self_check_issues) + "\n"
-                + ok_line + "\n"
-                "请同时对照图1的来车支路方向以及图2上的 5m/10m 网格，修正有问题的起点坐标：\n"
-                f"1. 冲突角色为 {role}。每个 S1/S2/S3 须落在亮青色线，并按该角色核对深青箭头所示的合法行驶方向。\n"
-                "2. 每个点独立看图2的 5m/10m 网格读取，严禁等差数列外推，已合格的 S 点请保持原坐标。\n"
-                "只输出一个合法 JSON 对象：{\"attack_plans\": [{\"start_xy\": [x, y], \"rationale\": \"...\"}]}"
-            )
-            raw_fix = client.chat([
-                {"role": "system", "content": "只输出一个合法 JSON 对象，不要 Markdown 代码块。"},
-                {"role": "user", "content": [
-                    {"type": "text", "text": fix_prompt},
-                    {"type": "image_url", "image_url": {"url": _data_url(source_bev)}},
-                    {"type": "image_url", "image_url": {"url": _data_url(overlay_p)}},
-                ]},
-            ])
-            resp_name = "vlm_self_check_response.txt" if sc_round == 0 else f"vlm_self_check_response_r{sc_round + 1}.txt"
-            (run_dir / resp_name).write_text(raw_fix if isinstance(raw_fix, str) else "")
-            fixed = parse_json_object(raw_fix)
-            if isinstance(fixed, dict) and isinstance(fixed.get("attack_plans"), list) and len(fixed["attack_plans"]) == len(plans):
-                plan["attack_plans"] = fixed["attack_plans"]
-            else:
-                break
+        plans = plan.get("attack_plans")
+        issues = []
+        if not plans and data.candidate.asset_requirement is not None:
+            issues = ["新增车辆缺少候选起点 attack_plans，无法核验车道流向。"]
+        elif plans and role not in ("oncoming", "crossing", "adjacent_cut_in", "lead_vehicle", "stationary"):
+            issues = ["缺少有效的冲突角色 conflict_role，无法核验候选起点。"]
+        elif plans:
+            issues, _ = _check_attack_plans_geometry(planning_frames_path, plans, rendered, role, scene_dir=frames_path.parent.parent)
+        if issues:
+            overlay_p = _render_self_check_overlay(planning_frames_path, plans or [], run_dir / "self_check_overlay.png", sample_root=frames_path.parent.parent)
+            if overlay_p is not None:
+                retrieved_bev_out = str(overlay_p)
+                evidence_dict["retrieved_bev_image"] = retrieved_bev_out
+            return ({
+                "suitability": "needs_information",
+                "reasons": issues,
+                "checks": {**decision["checks"], "lanes": "unknown"},
+                "target_window_s": None,
+                "adapted_plan": None,
+                "retrieval_suggestion": None,
+                "retrieved_bev_image": retrieved_bev_out,
+                "attack_input": None,
+                "evidence": evidence_dict,
+            }, "deterministic_geometry_check")
 
-    if self_check_issues:
-        decision.update(
-            suitability="needs_information",
-            checks={**decision["checks"], "lanes": "unknown"},
-            reasons=self_check_issues,
-            adapted_plan=None,
-            target_window_s=None,
-            retrieval_suggestion=None,
-        )
-
-    attack_input = None
-    if decision["suitability"] == "ready":
-        attack_input = _build_attack_input(data, rendered, decision)
-
-    payload = {
+    attack_input = _build_attack_input(data, rendered, decision) if decision["suitability"] == "ready" else None
+    return ({
         "suitability": decision["suitability"],
         "reasons": decision["reasons"],
         "checks": decision["checks"],
         "target_window_s": decision["target_window_s"],
         "adapted_plan": decision["adapted_plan"],
         "retrieval_suggestion": decision["retrieval_suggestion"],
-        "retrieved_bev_image": rendered["bev_image"],
+        "retrieved_bev_image": retrieved_bev_out,
         "attack_input": attack_input,
-        "evidence": {
-            "source_bev_image": str(source_bev),
-            "retrieved_bev_image": rendered["bev_image"],
-            "ego_trajectory_source": ego_traj_source,
-            "baseline_frames_path": str(baseline_sim_frames) if baseline_sim_frames else None,
-            "retrieved_trajectories": rendered["trajectories_path"],
-            "eval_frames": rendered["eval_frames"],
-            "ahead_or_side_vehicle_count": len(rendered.get("nearby_vehicles") or []),
-            "behind_only_vehicle_count": int(rendered.get("behind_only_count") or 0),
-            "ego_speed_alignment": _compute_ego_speed_alignment(data, rendered, planning_frames_path, single_vehicle),
-        },
-    }
-    return payload, getattr(client, "model", "unknown")
+        "evidence": evidence_dict,
+    }, "deterministic")
 
 
 def run(input_data: dict) -> dict:
     started = perf_counter()
-    llm_client = input_data.get("_llm_client")
     clean = {k: v for k, v in input_data.items() if k != "_llm_client"}
-    try:
-        data = Input.model_validate(clean)
-    except Exception as error:
-        return {
-            "status": "error", "tool": "edit_planner",
-            "error": {"type": "input_validation_error", "message": "edit_planner input failed schema validation",
-                      "details": validation_details(error)},
-            "meta": {"mode": "real", "model": None, "attempts": 0, "elapsed_seconds": round(perf_counter() - started, 4)},
-        }
-
+    data = Input.model_validate(clean)
     run_dir = RECORDS_ROOT / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ") + "_" + uuid4().hex[:8])
     run_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        evaluated, model_name = _evaluate_one(data, run_dir, llm_client=llm_client)
-        result = Output.model_validate({
-            **evaluated,
-            "scene_id": data.scene_ref.scene_id,
-            "scene_token": data.scene_ref.scene_token,
-            "candidate_id": data.candidate_id,
-            "target_scene": data.scenario_result.target_scene,
-            "failure_context": data.scenario_result.failure_context.model_dump(mode="json"),
-        }).model_dump(mode="json")
-    except Exception as error:
-        return {
-            "status": "error", "tool": "edit_planner",
-            "error": {"type": "edit_planning_error", "message": str(error)},
-            "meta": {"mode": "real", "model": None, "attempts": 1, "elapsed_seconds": round(perf_counter() - started, 4),
-                     "record_dir": str(run_dir)},
-        }
-
+    evaluated, mode_label = _evaluate_one(data, run_dir)
+    result = Output.model_validate({
+        **evaluated,
+        "scene_id": data.scene_ref.scene_id,
+        "scene_token": data.scene_ref.scene_token,
+        "candidate_id": data.candidate_id,
+        "target_scene": data.scenario_result.target_scene,
+        "failure_context": data.scenario_result.failure_context.model_dump(mode="json"),
+    }).model_dump(mode="json")
     return {
         "status": "success",
         "tool": "edit_planner",
         "result": result,
-        "meta": {"mode": "real", "model": model_name, "attempts": 1,
+        "meta": {"mode": mode_label, "model": None, "attempts": 1,
                  "elapsed_seconds": round(perf_counter() - started, 4), "record_dir": str(run_dir)},
     }

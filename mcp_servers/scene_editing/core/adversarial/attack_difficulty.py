@@ -304,7 +304,7 @@ def write_followup(branch,record,config):
     atomic_json(branch/'followup-agent.json',followup)
     followup.update(output=str(branch/'future_agent_run'),attack_candidate_id='seed_000',
         binding_path=str(branch/'formal-witness-binding.json'),
-        timeout_seconds=600,max_tokens=16384,max_turns=10,max_edit_candidates=5,max_inspections=3,
+        timeout_seconds=600,max_tokens=32768,max_turns=10,max_edit_candidates=5,max_inspections=3,
         image_scene=None,cameras=['CAM_F0'])
     atomic_json(branch/'followup-agent.json',followup)
     (branch/'followup-commands.txt').write_text(f'{sys.executable} scripts/run_ego_branch_agent.py --config {branch}/followup-agent.json\n')

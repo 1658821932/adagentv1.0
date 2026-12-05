@@ -17,3 +17,5 @@ class Output(OutputModel):
     pdm_scores_file: NonEmptyStr = Field(description='Official PDM CSV actually read.')
     scene_count: PositiveInt = Field(default=1, description='Number of matched evaluated scenes.')
     scene_results: list[dict[str, Any]] = Field(default_factory=list, description='Per-scene official score and failure selection.')
+    rollout_bev_image: str | None = Field(default=None, description='Closed-loop rollout BEV PNG for Main Agent visual acceptance.')
+    keyframe_grid_image: str | None = Field(default=None, description='3-keyframe front-camera strip JPG for Main Agent visual acceptance.')

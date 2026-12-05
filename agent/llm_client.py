@@ -40,7 +40,9 @@ class LLMClient:
         # Optional live sink for streamed deltas: fn(kind, text) with kind in {"reasoning","content"}.
         self.on_delta = None
 
-        self.api_key = os.getenv(file_config.get("api_key_env", "OPENAI_API_KEY"))
+        from api_config import _pick_api_key
+        _env_name = file_config.get("api_key_env", "OPENAI_API_KEY")
+        self.api_key = _pick_api_key(_env_name, os.getenv(_env_name) or "")
         self.base_url = file_config.get("base_url")
         self.model = file_config["model"]
         self.timeout = int(file_config["timeout"])

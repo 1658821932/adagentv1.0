@@ -5,7 +5,7 @@ import json
 
 # Fields needed for orchestration, completion, recovery and the next tool.
 FIELDS = {
-    "failure_analyzer": ("token","result_path","report_path","violation_step","simulation","map_location","evidence_dir","bev_image","failure","kinematics",
+    "failure_analyzer": ("token","result_path","report_path","violation_step","simulation","map_location","evidence_dir","bev_image","camera_grid_image","failure","kinematics",
                          "environment","verification"),
     "scene_instance_generator": ("target_scene","failure_context","kinematics","source_bev_image","candidates"),
     "video_retriever": ("video_path","source_file","source_segment","match_score","mode","candidate_id"),
@@ -13,7 +13,7 @@ FIELDS = {
                      "failure_context","checks","target_window_s","adapted_plan","retrieval_suggestion","retrieved_bev_image","attack_input"),
     "attack_vehicle_editor": ("status","stage","mode","run_dir","scene_id","scene_token","operation","plan_choice","shared_history","target_track","selected_candidate_id","frozen_scene_path","frames_path","trajectory_path","provenance_path","submission_path","simulation_input","native_export","rendered_videos"),
     "policy_runner": ("result_dir","policy_result","collision_report","evaluation_scope","pdm_subscores","policy_behavior_summary","ego_sim_frames_path","rollout_dir","reward_dir","candidate_rewards_present","rlft_training_data","rlft_data_report","pdm_challenge","startup_timing_report"),
-    "failure_case_filter": ("is_failure_case","pdm_scores_file","scene_count","failure_cases","scene_results"),
+    "failure_case_filter": ("is_failure_case","pdm_scores_file","scene_count","failure_cases","scene_results","rollout_bev_image","keyframe_grid_image"),
     "policy_trainer": ("checkpoint","training_mode","log_path","training_audit","data_preparation","work_dir","epochs","final_loss","training_config","export_dir"),
 }
 ANALYSIS_FIELDS = ("name","group_id","id","failure_type","failure_reason","base_scene",
@@ -151,9 +151,9 @@ def compact_state(source):
                                                     "failure_stage","backend_error_type","archive_validated","scene_validated",
                                                     "error_details","recovery_hint"))
                 message=entry["result"]["error"].get("message")
-                if isinstance(message,str) and len(message)>1600:
-                    entry["result"]["error"]["message"]=message[:800]+" [middle omitted; see result_ref] "+message[-800:]
-                    entry["result"]["error"]["message_omitted_characters"]=len(message)-1600
+                if isinstance(message,str) and len(message)>8000:
+                    entry["result"]["error"]["message"]=message[:4000]+" [middle omitted; see result_ref] "+message[-4000:]
+                    entry["result"]["error"]["message_omitted_characters"]=len(message)-8000
                 # Unstructured diagnostics remain available in the original result_ref.
         # Successful historical calls don't need a second copy of their inputs.
         # Retain failed-call inputs verbatim for corrective retries.
