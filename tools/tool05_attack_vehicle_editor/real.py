@@ -1,6 +1,8 @@
 """Tool 05 real adapter: Pure atomic 2-switch editor (edit_ego / add_attack_vehicle) with unified SubAgent search."""
 from __future__ import annotations
 
+import shutil
+
 import base64
 import json
 import math
@@ -405,7 +407,81 @@ def run(input_data: dict) -> dict:
                 f"scene_ref must be a dict with frames_path (got {type(scene_ref).__name__}); omit scene_ref when passing attack_input_ref from Tool 04.",
             )
 
+        if data.autonomous_goal is not None:
+            from tools.tool05_attack_vehicle_editor.internal_orchestrator import run_autonomous_edit
+            base_bev = None
+            if data.attack_input_ref:
+                _ref_obj = json.loads(Path(data.attack_input_ref).expanduser().read_text(encoding="utf-8"))
+                base_bev = (_ref_obj.get("result") or _ref_obj).get("retrieved_bev_image")
+            auto_out = run_autonomous_edit(
+                scene_ref=scene_ref,
+                goal_instruction=data.autonomous_goal,
+                reference_bev_image=ref_bev,
+                base_bev_image=base_bev,
+                ego_reference_frames_path=data.ego_reference_frames_path,
+                timeout=data.timeout,
+                llm_client=llm_client,
+            )
+            if auto_out.get("status") != "completed" or not auto_out.get("result"):
+                n_steps = len(auto_out.get("trace") or [])
+                raise EditingError(
+                    "autonomous_edit_unable_to_complete",
+                    f"Tool 05 autonomous edit did not produce a valid scene (steps={n_steps}).",
+                )
+            return {
+                "status": "success",
+                "tool": "attack_vehicle_editor",
+                "result": auto_out["result"],
+                "meta": {
+                    "mode": "autonomous_4tool",
+                    "deleted_tracks": auto_out.get("deleted_tracks"),
+                    "target_track": auto_out.get("target_track"),
+                    "last_verify": auto_out.get("last_verify"),
+                    "trace": auto_out.get("trace"),
+                },
+            }
+
         frames_path = Path(scene_ref["frames_path"]).expanduser()
+        deleted_tracks_info = None
+        if data.delete_vehicle_tracks:
+            from common.vehicle_deletion import apply_vehicle_deletion
+            import uuid
+            del_out_dir = (
+                PROJECT_ROOT / "mcp_servers" / "scene_editing" / "runtime"
+                / f"deleted_{uuid.uuid4().hex[:12]}" / "scene"
+            )
+            try:
+                deleted_tracks_info = apply_vehicle_deletion(
+                    frames_path.parent.parent, del_out_dir, list(data.delete_vehicle_tracks)
+                )
+            except ValueError as err:
+                raise EditingError("editing_input_invalid", str(err)) from None
+            scene_ref = dict(
+                scene_ref,
+                sample_root=deleted_tracks_info["cleaned_scene_dir"],
+                frames_path=deleted_tracks_info["frames_path"],
+                cameras_path=str(Path(deleted_tracks_info["cleaned_scene_dir"]) / "metadata" / "cameras.json"),
+                manifest_path=str(Path(deleted_tracks_info["cleaned_scene_dir"]) / "manifest.json"),
+            )
+            frames_path = Path(deleted_tracks_info["frames_path"])
+            if not data.edit_ego and not data.add_attack_vehicle:
+                exported = run_attack_editing({
+                    "scene_ref": scene_ref,
+                    "operation": "ego_only",
+                    "prepare_ego_history": False,
+                    "instruction": f"delete_vehicles: {deleted_tracks_info['deleted_tracks']}",
+                    "timeout": data.timeout,
+                })
+                if isinstance(exported, dict):
+                    for _k in ("frozen_scene_path",):
+                        if exported.get(_k) and Path(exported[_k]).is_dir():
+                            Path(exported[_k]).joinpath("deleted_tracks.json").write_text(Path(deleted_tracks_info["deleted_tracks_json"]).read_text(encoding="utf-8"), encoding="utf-8")
+                    _sim_in = exported.get("simulation_input")
+                    if isinstance(_sim_in, dict) and _sim_in.get("scenario_data_folder_path"):
+                        _sd = Path(_sim_in["scenario_data_folder_path"])
+                        if _sd.is_dir():
+                            _sd.joinpath("deleted_tracks.json").write_text(Path(deleted_tracks_info["deleted_tracks_json"]).read_text(encoding="utf-8"), encoding="utf-8")
+                return {"status": "success", "tool": "attack_vehicle_editor", "result": exported}
         need_ego_subagent = bool(data.edit_ego and data.ego_route is None and (data.ego_zone is not None or (data.ego_instruction is not None and data.ego_target_speed_mps is None)))
         zone_overlay_path = None
         placeable_lanes: list[list[list[float]]] = []
@@ -466,6 +542,12 @@ def run(input_data: dict) -> dict:
                 backend_args["revision_feedback"] = {"summary": data.revision_feedback}
             result = run_attack_editing(backend_args)
             pass  # keep AttackResult schema-strict (extra=forbid)
+            if deleted_tracks_info and isinstance(result, dict):
+                if result.get("frozen_scene_path") and Path(result["frozen_scene_path"]).is_dir():
+                    Path(result["frozen_scene_path"]).joinpath("deleted_tracks.json").write_text(Path(deleted_tracks_info["deleted_tracks_json"]).read_text(encoding="utf-8"), encoding="utf-8")
+                _sim_in = result.get("simulation_input")
+                if isinstance(_sim_in, dict) and _sim_in.get("scenario_data_folder_path") and Path(_sim_in["scenario_data_folder_path"]).is_dir():
+                    Path(_sim_in["scenario_data_folder_path"]).joinpath("deleted_tracks.json").write_text(Path(deleted_tracks_info["deleted_tracks_json"]).read_text(encoding="utf-8"), encoding="utf-8")
             return {"status": "success", "tool": "attack_vehicle_editor", "result": result}
 
         # Atomic edit B: add_attack_vehicle (against real current-policy ego_reference_frames_path from Tool 06!)

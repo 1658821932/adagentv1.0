@@ -107,7 +107,10 @@ def run_simulation(config_path: str, checkpoint_path: str, model_name: str, data
             value = options[key]
             env[env_key] = str(value).lower() if isinstance(value, bool) else str(value)
     # Serialize the source using the simulator's NumPy version. Inputs remain untouched.
-    stage_dir = current_run("worldengine").input / "compatible_scenarios"
+        stage_dir = current_run("worldengine").input / "compatible_scenarios"
+    if scenario_folder is not None and (scenario_folder / "deleted_tracks.json").is_file():
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        (stage_dir / "deleted_tracks.json").write_text((scenario_folder / "deleted_tracks.json").read_text(encoding="utf-8"), encoding="utf-8")
     staged_scene = stage_dir / "all_scenarios.pkl"
     batch_pkls = options.get("batch_scenario_pkls")
     if isinstance(batch_pkls, list) and batch_pkls:

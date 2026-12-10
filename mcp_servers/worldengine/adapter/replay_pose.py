@@ -77,6 +77,11 @@ def install(renderer_only=False):
     mtgs.rasterization=lambda **kwargs:rasterize_cameras_sequentially(original_raster,**kwargs)
     original_asset=MTGSRenderEngine.set_asset
     def set_asset(renderer,asset):
+        import json as _json, os as _os
+        _del_json = _os.environ.get('WE_DELETED_TRACKS_JSON', '').strip()
+        if _del_json and _os.path.isfile(_del_json):
+            _deleted = set(_json.loads(open(_del_json, encoding='utf-8').read()))
+            asset = {k: v for k, v in asset.items() if k.split('_')[-1] not in _deleted}
         with get_timing('simulator').span('gaussian_model_setup'):
             original_asset(renderer,asset)
         scene=renderer.engine.current_scene

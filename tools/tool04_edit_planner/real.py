@@ -122,10 +122,26 @@ def run(input_data: dict) -> dict:
 
     src_ego_v0 = (data.scenario_result.kinematics.get("ego") or {}).get("speed_start_mps")
     base_ego_v0 = _t0_speed_mps(frames_path)
+    from common.vehicle_deletion import list_deletable_rigid_tracks
+    deletable_tracks = list_deletable_rigid_tracks(frames_path.parent.parent)
+    deletable_nearby = []
+    for nv in (rendered.get("nearby_vehicles") or []):
+        trk = str(nv.get("track") or "")
+        if trk and trk in deletable_tracks:
+            deletable_nearby.append({
+                "track_id": trk,
+                "label": nv.get("label", "vehicle"),
+                "rel_lon_m": nv.get("rel_lon_at_start_m"),
+                "rel_lat_m": nv.get("rel_lat_at_start_m"),
+            })
+    n_nearby = len(rendered.get("nearby_vehicles") or [])
     static_summary = {
         "source_ego_speed_start_mps": src_ego_v0,
         "base_ego_speed_start_mps": base_ego_v0,
-        "nearby_vehicles_t0": len(rendered.get("nearby_vehicles") or []),
+        "nearby_vehicles_t0": n_nearby,
+        "deletable_nearby_count": len(deletable_nearby),
+        "static_non_deletable_count": max(0, n_nearby - len(deletable_nearby)),
+        "deletable_nearby_vehicles_t0": deletable_nearby,
     }
     evidence_dict = {
         "source_bev_image": str(source_bev),
