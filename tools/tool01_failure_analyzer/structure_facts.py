@@ -28,10 +28,10 @@ from common.pdm_scores import score_file
 NEARBY_RADIUS_M = 30.0
 COLLISION_CONTACT_M = 0.1
 DEFAULT_MAPS_ROOT = "data/navtrain_ep_per1/maps"
-EGO_HISTORY_COLOR = "#d500f9"
-EGO_COLOR = "#f57c00"
-OTHER_COLOR = "#1976d2"
-VIOLATION_EDGE = "#ff1744"
+EGO_HISTORY_COLOR = "#facc15"
+EGO_COLOR = "#ff6d00"
+OTHER_COLOR = "#37474f"
+VIOLATION_EDGE = "#dc2626"
 
 
 class FactsError(RuntimeError):
@@ -488,6 +488,9 @@ def render_scene_bev(
     title: str | None = None,
     sample_root: Path | None = None,
     highlight_placeable_lanes: bool = False,
+    e0_radius_m: float | None = None,
+    other_max_frames: int | None = None,
+    ego_up: bool = True,
 ):
     """Unified BEV renderer for both Tool 01 (simulation) and Tool 04 (real dataset)."""
     try:
@@ -517,8 +520,32 @@ def render_scene_bev(
     utm_to_metric = Transformer.from_crs(utm_epsg, metric, always_xy=True)
     layers = {name: frame.to_crs(metric) for name, frame in layers.items()}
 
+    _rot_rad = 0.0
+    _ox_rot, _oy_rot = 0.0, 0.0
+    if ego_up:
+        _ox_rot, _oy_rot = utm_to_metric.transform(float(pose0[0, 3]), float(pose0[1, 3]))
+        _h0_utm = ego_heading(frames[0], 0)
+        _x1_r, _y1_r = utm_to_metric.transform(float(pose0[0, 3]) + math.cos(_h0_utm), float(pose0[1, 3]) + math.sin(_h0_utm))
+        _rot_rad = math.pi / 2.0 - math.atan2(_y1_r - _oy_rot, _x1_r - _ox_rot)
+        _rot_deg = math.degrees(_rot_rad)
+        _rot_layers = {}
+        for _lname, _lframe in layers.items():
+            if _lframe is not None and len(_lframe):
+                _sub = _lframe.cx[_ox_rot - 100:_ox_rot + 100, _oy_rot - 100:_oy_rot + 100].copy()
+                if len(_sub):
+                    _sub = _sub.set_geometry(_sub.geometry.rotate(_rot_deg, origin=(_ox_rot, _oy_rot)))
+                _rot_layers[_lname] = _sub
+            else:
+                _rot_layers[_lname] = _lframe
+        layers = _rot_layers
+    _cr_rot, _sr_rot = math.cos(_rot_rad), math.sin(_rot_rad)
+
     def to_metric(x, y):
-        return utm_to_metric.transform(float(x), float(y))
+        mx, my = utm_to_metric.transform(float(x), float(y))
+        if not ego_up:
+            return mx, my
+        dx, dy = mx - _ox_rot, my - _oy_rot
+        return _ox_rot + _cr_rot * dx - _sr_rot * dy, _oy_rot + _sr_rot * dx + _cr_rot * dy
 
     def to_heading(x, y, yaw):
         x0, y0 = to_metric(x, y)
@@ -537,7 +564,7 @@ def render_scene_bev(
         axis.add_patch(PlotPolygon(pts, closed=True, facecolor=color, edgecolor=edgecolor, linewidth=linewidth, alpha=alpha, zorder=zorder))
         c = pts.mean(axis=0)
         cx, cy = float(c[0]), float(c[1])
-        if all(math.hypot(cx - ax_x, cy - ax_y) >= 3.5 for ax_x, ax_y in drawn_arrow_centers):
+        if e0_radius_m is None and all(math.hypot(cx - ax_x, cy - ax_y) >= 3.5 for ax_x, ax_y in drawn_arrow_centers):
             drawn_arrow_centers.append((cx, cy))
             axis.add_patch(FancyArrowPatch((cx, cy), (cx + 4.0 * math.cos(yaw), cy + 4.0 * math.sin(yaw)),
                                            arrowstyle="-|>", mutation_scale=8.5, linewidth=0.75, color="black", zorder=zorder + 1))
@@ -570,7 +597,7 @@ def render_scene_bev(
         elif min_dist <= radius_m:
             nearby.append((track, rows, min_dist, viol_dist))
 
-    figure = Figure(figsize=(12, 9), dpi=dpi)
+    figure = Figure(figsize=(10, 10) if e0_radius_m is not None else (12, 9), dpi=dpi)
     FigureCanvasAgg(figure)
     axis = figure.subplots()
     layers["lanes_polygons"].plot(ax=axis, facecolor="#edf1f5", edgecolor="#9ca8b6", linewidth=0.55, zorder=0)
@@ -578,7 +605,42 @@ def render_scene_bev(
     layers["baseline_paths"].plot(ax=axis, color="#d5a21c", linewidth=0.55, alpha=0.75, zorder=2)
     layers["intersections"].boundary.plot(ax=axis, color="black", linewidth=1.6, zorder=3)
 
-    ego_points, ego_yaws, ego_traj, body_geometry = [], [], [], []
+    def _front_pt(shape_pts, yaw_rad):
+        arr = np.asarray(shape_pts, dtype=float)
+        c = arr.mean(axis=0)
+        ux, uy = math.cos(yaw_rad), math.sin(yaw_rad)
+        half_l = float(np.max((arr[:, 0] - c[0]) * ux + (arr[:, 1] - c[1]) * uy))
+        return (float(c[0] + half_l * ux), float(c[1] + half_l * uy))
+
+    def _draw_arrow_tip(ax, pts_xy, yaw_rad, col, lw=2.0, z=9):
+        # Open hollow arrow ("->") clearly distinct from solid lane-centerline triangles.
+        # If trajectory exits the E0-centered view box, place the arrow at the last visible point inside the box.
+        vis_pts = pts_xy
+        if e0_radius_m is not None and len(pts_xy) >= 2:
+            margin = max(1.0, e0_radius_m - 1.2)
+            in_idxs = [
+                k for k, (px, py) in enumerate(pts_xy)
+                if abs(px - ego_points[0][0]) <= margin and abs(py - ego_points[0][1]) <= margin
+            ]
+            if in_idxs and in_idxs[-1] < len(pts_xy) - 1:
+                vis_pts = pts_xy[: in_idxs[-1] + 1]
+        if len(vis_pts) >= 2 and math.hypot(vis_pts[-1][0] - vis_pts[0][0], vis_pts[-1][1] - vis_pts[0][1]) >= 0.6:
+            p1 = vis_pts[-1]
+            ux, uy = math.cos(yaw_rad), math.sin(yaw_rad)
+            for k in range(len(vis_pts) - 2, -1, -1):
+                dx, dy = p1[0] - vis_pts[k][0], p1[1] - vis_pts[k][1]
+                d = math.hypot(dx, dy)
+                if d >= 0.8:
+                    ux, uy = dx / d, dy / d
+                    break
+            tail = (p1[0] - ux * 1.4, p1[1] - uy * 1.4)
+            ax.annotate("", xy=p1, xytext=tail, arrowprops=dict(arrowstyle="->", color=col, lw=lw, mutation_scale=14), zorder=z)
+        elif len(vis_pts) >= 1:
+            p0 = vis_pts[0]
+            p1 = (p0[0] + 1.6 * math.cos(yaw_rad), p0[1] + 1.6 * math.sin(yaw_rad))
+            ax.annotate("", xy=p1, xytext=p0, arrowprops=dict(arrowstyle="->", color=col, lw=lw, mutation_scale=13), zorder=z)
+
+    ego_points, ego_front_points, ego_yaws, ego_traj, body_geometry = [], [], [], [], []
     label_frames = {0, 3, end_frame} | {i for i in range(0, end_frame + 1, 3)}
     if violation_frame is not None:
         label_frames.add(violation_frame)
@@ -590,16 +652,17 @@ def render_scene_bev(
         x, y, yaw = to_heading(c[0], c[1], ego_heading(frames[idx], idx))
         is_viol = violation_frame is not None and idx == violation_frame
         is_hist = idx <= 3
-        fill = EGO_HISTORY_COLOR if (is_hist and not is_viol) else EGO_COLOR
-        edge = VIOLATION_EDGE if is_viol else ("#4a0072" if is_hist else "black")
+        fill = "#ef4444" if is_viol else (EGO_HISTORY_COLOR if is_hist else EGO_COLOR)
+        edge = VIOLATION_EDGE if is_viol else ("#a16207" if is_hist else "black")
         lw = 2.2 if is_viol else (1.6 if is_hist else 0.75)
-        draw_ego = (idx % 2 == 0) or (idx in (0, 3, end_frame)) or is_viol
+        draw_ego = (idx == 0 or is_viol) if e0_radius_m is not None else ((idx % 2 == 0) or (idx in (0, 3, end_frame)) or is_viol)
         if draw_ego:
             draw_body(axis, ego_shape, yaw, fill, "",
-                      alpha=0.88 if is_viol else (0.90 if is_hist else 0.70),
+                      alpha=0.42 if is_viol else (0.32 if e0_radius_m is not None else (0.90 if is_hist else 0.70)),
                       zorder=12 if is_viol else (11 if is_hist else 9),
                       show_label=False, edgecolor=edge, linewidth=lw)
         ego_points.append((x, y))
+        ego_front_points.append(_front_pt(ego_shape, yaw))
         ego_yaws.append(yaw)
         ego_traj.append({"frame": idx, "t_s": round(frame_times[idx], 2),
                          "x": round(float(x), 3), "y": round(float(y), 3), "yaw_rad": round(float(yaw), 4)})
@@ -621,27 +684,111 @@ def render_scene_bev(
     eyaw0 = ego_yaws[0]
     cos_y0, sin_y0 = math.cos(-eyaw0), math.sin(-eyaw0)
 
-    ego_arr = np.asarray(ego_points)
+    ego_arr = np.asarray(ego_front_points if e0_radius_m is not None else ego_points)
     if len(ego_arr) > 3:
-        axis.plot(ego_arr[:4, 0], ego_arr[:4, 1], color=EGO_HISTORY_COLOR, linewidth=3.8, zorder=10)
-        axis.plot(ego_arr[3:, 0], ego_arr[3:, 1], color=EGO_COLOR, linewidth=2.5, zorder=6)
+        axis.plot(ego_arr[:4, 0], ego_arr[:4, 1], color=EGO_HISTORY_COLOR, linewidth=3.4, zorder=10)
+        axis.plot(ego_arr[3:, 0], ego_arr[3:, 1], color=EGO_COLOR, linewidth=2.6, zorder=10)
+        if e0_radius_m is not None:
+            _draw_arrow_tip(axis, ego_front_points[3:], ego_yaws[-1], EGO_COLOR, lw=2.4, z=11)
     else:
-        axis.plot(ego_arr[:, 0], ego_arr[:, 1], color=EGO_HISTORY_COLOR, linewidth=2.8, zorder=6)
+        axis.plot(ego_arr[:, 0], ego_arr[:, 1], color=EGO_HISTORY_COLOR, linewidth=2.8, zorder=10)
+        if e0_radius_m is not None:
+            _draw_arrow_tip(axis, ego_front_points, ego_yaws[-1], EGO_HISTORY_COLOR, lw=2.4, z=11)
+
+    culprit_track = None
+    if violation_frame is not None and nearby:
+        best_c = min(nearby, key=lambda x: x[3] if x[3] is not None else math.inf)
+        if best_c[3] is not None and best_c[3] <= COLLISION_CONTACT_M:
+            culprit_track = best_c[0]
+
+    # Highlight road curb near ego at violation_frame in vivid rose-red if ego is offroad or within 1.5m of drivable boundary
+    curb_highlighted = False
+    offroad_side = None
+    offroad_corners = []
+    if violation_frame is not None:
+        try:
+            from shapely.geometry import Point as _Pt
+            from shapely.ops import unary_union as _uu
+            _v_ego_utm = ego_body(frames[violation_frame], violation_frame)
+            _vc = center_of(_v_ego_utm)
+            _da_geoms = []
+            from shapely.geometry import Polygon as _Poly
+            _v_poly = _Poly(shape_of(_v_ego_utm))
+            for _lk in ("lanes_polygons", "intersections", "road_segments"):
+                if _lk in layers and layers[_lk] is not None:
+                    for _g in layers[_lk].geometry:
+                        if _g is not None and not _g.is_empty:
+                            _da_geoms.append(_g)
+            if _da_geoms:
+                _da_union = _uu(_da_geoms)
+                _v_pts = shape_of(_v_ego_utm)
+                _vc_m = _v_pts.mean(axis=0)
+                _, _, _vyaw_m = to_heading(_vc[0], _vc[1], ego_heading(frames[violation_frame], violation_frame))
+                _vcy, _vsy = math.cos(-_vyaw_m), math.sin(-_vyaw_m)
+                for _px, _py in _v_pts:
+                    if not _da_union.contains(_Pt(_px, _py)):
+                        _dx, _dy = float(_px - _vc_m[0]), float(_py - _vc_m[1])
+                        _lon = _dx * _vcy - _dy * _vsy
+                        _lat = _dx * _vsy + _dy * _vcy
+                        offroad_corners.append(("F" if _lon >= 0 else "R") + ("L" if _lat >= 0 else "R"))
+                _hl = any(c.endswith("L") for c in offroad_corners)
+                _hr = any(c.endswith("R") for c in offroad_corners)
+                if _hl and not _hr:
+                    offroad_side = "left_boundary"
+                elif _hr and not _hl:
+                    offroad_side = "right_boundary"
+                elif _hl and _hr:
+                    offroad_side = "front_curb_or_road_end" if all(c.startswith("F") for c in offroad_corners) else "both_sides_offroad"
+                _is_outside = not _da_union.contains(_v_poly)
+                if _is_outside:
+                    _vpt = _Pt(_vc[0], _vc[1]).buffer(10.0)
+                    _curb = _da_union.boundary.intersection(_vpt)
+                    if not _curb.is_empty:
+                        _geoms = [g for g in (list(_curb.geoms) if hasattr(_curb, "geoms") else [_curb]) if hasattr(g, "xy")]
+                        # Only highlight the curb segment(s) actually touched/crossed by Ego (distance <= 1.5m)
+                        _hit = [g for g in _geoms if _v_poly.distance(g) <= 1.5]
+                        if not _hit and _geoms:
+                            _hit = [min(_geoms, key=lambda g: _v_poly.distance(g))]
+                        for _g in _hit:
+                            _gx, _gy = _g.xy
+                            axis.plot(_gx, _gy, color="#9333ea", linewidth=3.4, alpha=0.92, zorder=11.5)
+                            curb_highlighted = True
+        except Exception:
+            pass
 
     actor_records, actor_trajs = [], {}
+    has_added_vehicle = False
     for number, (track, rows, min_dist, viol_dist) in enumerate(nearby, start=1):
+        is_culprit = (culprit_track is not None and track == culprit_track)
+        is_added = str(track).startswith("synthetic_vehicle_")
+        if is_added:
+            has_added_vehicle = True
+        veh_color = "#9333ea" if is_culprit else OTHER_COLOR
+        veh_edge = "#581c87" if is_culprit else "#1e293b"
+        veh_lw = 2.0 if is_culprit else 0.9
         obs_frames = sorted(rows)
-        pts, yaws, traj = [], [], []
+        pts, front_pts, yaws, traj = [], [], [], []
         for obs_i, idx in enumerate(obs_frames):
             item = rows[idx]
             actor_utm = actor_body(item, frames[idx], idx)
             actor_shape = shape_of(actor_utm)
             c = center_of(actor_utm)
             x, y, yaw = to_heading(c[0], c[1], item["world_yaw"])
-            if obs_i % 2 == 0 or obs_i == len(obs_frames) - 1:
+            if other_max_frames is not None:
+                is_coll_viol_box = bool(is_culprit and violation_frame is not None and idx == violation_frame)
+                if is_coll_viol_box:
+                    draw_body(axis, actor_shape, yaw, "#9333ea", "",
+                              alpha=0.50, zorder=10,
+                              show_label=False, edgecolor="#000000" if is_added else "#581c87", linewidth=2.6 if is_added else 2.0)
+                elif obs_i == 0 and idx < other_max_frames:
+                    draw_body(axis, actor_shape, yaw, OTHER_COLOR, "",
+                              alpha=0.42 if is_added else 0.30, zorder=9 if is_added else 7,
+                              show_label=False, edgecolor="#000000" if is_added else "#1e293b", linewidth=2.5 if is_added else 0.9)
+            elif obs_i % 2 == 0 or obs_i == len(obs_frames) - 1:
                 draw_body(axis, actor_shape, yaw, OTHER_COLOR, "",
                           alpha=0.35, zorder=7, show_label=False)
             pts.append((x, y))
+            front_pts.append(_front_pt(actor_shape, yaw))
             yaws.append(yaw)
             traj.append({"frame": idx, "t_s": round(frame_times[idx], 2),
                          "x": round(float(x), 3), "y": round(float(y), 3), "yaw_rad": round(float(yaw), 4)})
@@ -670,7 +817,34 @@ def render_scene_bev(
             lane_lat_v, lane_yaw_v = _lane_relative_pose(pts[v_idx][0], pts[v_idx][1], yaws[v_idx], _bl_geoms)
         first_item = rows[obs_frames[0]]
         pts_arr = np.asarray(pts)
-        axis.plot(pts_arr[:, 0], pts_arr[:, 1], color=OTHER_COLOR, linewidth=1.6, alpha=0.7, zorder=6)
+        if other_max_frames is not None:
+            veh_hist_col = "#78909c"
+            veh_fut_col = "#1e293b"
+            draw_items = [(fidx, front_pts[k], yaws[k]) for k, fidx in enumerate(obs_frames) if fidx < other_max_frames]
+            fpts_draw = [pt for _, pt, _ in draw_items]
+            fyaws_draw = [yw for _, _, yw in draw_items]
+            hist_pts = [pt for fidx, pt, _ in draw_items if fidx <= 3]
+            fut_pts = [pt for fidx, pt, _ in draw_items if fidx >= 3]
+            if len(fpts_draw) >= 2:
+                lw_line = 2.4 if is_culprit else 1.9
+                al_line = 0.92 if is_culprit else 0.85
+                z_line = 10 if is_culprit else 8
+                if len(hist_pts) >= 2:
+                    ah = np.asarray(hist_pts)
+                    axis.plot(ah[:, 0], ah[:, 1], color=veh_hist_col, linewidth=lw_line, alpha=al_line, zorder=z_line)
+                if len(fut_pts) >= 2:
+                    af = np.asarray(fut_pts)
+                    axis.plot(af[:, 0], af[:, 1], color=veh_fut_col, linewidth=lw_line, alpha=al_line, zorder=z_line)
+                elif len(hist_pts) < 2:
+                    arr_d = np.asarray(fpts_draw)
+                    axis.plot(arr_d[:, 0], arr_d[:, 1], color=veh_fut_col if draw_items[-1][0] > 3 else veh_hist_col, linewidth=lw_line, alpha=al_line, zorder=z_line)
+                tip_col = veh_fut_col if draw_items[-1][0] > 3 else veh_hist_col
+                _draw_arrow_tip(axis, fpts_draw, fyaws_draw[-1], tip_col, lw=2.2 if is_culprit else 1.8, z=10 if is_culprit else 9)
+            elif len(fpts_draw) == 1:
+                tip_col = veh_fut_col if draw_items[0][0] > 3 else veh_hist_col
+                _draw_arrow_tip(axis, fpts_draw, fyaws_draw[0], tip_col, lw=2.2 if is_culprit else 1.8, z=10 if is_culprit else 9)
+        else:
+            axis.plot(pts_arr[:, 0], pts_arr[:, 1], color=OTHER_COLOR, linewidth=1.6, alpha=0.7, zorder=6)
         vid = f"V{number}"
         actor_records.append({
             "vehicle": vid,
@@ -806,13 +980,22 @@ def render_scene_bev(
                         next_arrow += 10.0
     from matplotlib.ticker import FixedLocator, FuncFormatter
     ox_m, oy_m = to_metric(float(pose0[0, 3]), float(pose0[1, 3]))
+    if e0_radius_m is not None and e0_radius_m > 0:
+        eff_r = float(e0_radius_m)
+        if violation_frame is not None and 0 <= violation_frame < len(ego_points):
+            vx, vy = ego_points[violation_frame]
+            eff_r = max(eff_r, max(abs(vx - ox_m), abs(vy - oy_m)) + 12.0)
+        low = np.array([ox_m - eff_r, oy_m - eff_r], dtype=float)
+        high = np.array([ox_m + eff_r, oy_m + eff_r], dtype=float)
     axis.set_xlim(low[0], high[0])
     axis.set_ylim(low[1], high[1])
     axis.set_aspect("equal", adjustable="box")
-    x_maj = ox_m + np.arange(math.floor((low[0] - ox_m) / 10.0) * 10.0, math.ceil((high[0] - ox_m) / 10.0) * 10.0 + 1.0, 10.0)
-    y_maj = oy_m + np.arange(math.floor((low[1] - oy_m) / 10.0) * 10.0, math.ceil((high[1] - oy_m) / 10.0) * 10.0 + 1.0, 10.0)
-    x_min = ox_m + np.arange(math.floor((low[0] - ox_m) / 5.0) * 5.0, math.ceil((high[0] - ox_m) / 5.0) * 5.0 + 1.0, 5.0)
-    y_min = oy_m + np.arange(math.floor((low[1] - oy_m) / 5.0) * 5.0, math.ceil((high[1] - oy_m) / 5.0) * 5.0 + 1.0, 5.0)
+    maj_step = 5.0 if (e0_radius_m is not None and e0_radius_m <= 40.0) else 10.0
+    min_step = 2.5 if maj_step == 5.0 else 5.0
+    x_maj = ox_m + np.arange(math.floor((low[0] - ox_m) / maj_step) * maj_step, math.ceil((high[0] - ox_m) / maj_step) * maj_step + 0.1, maj_step)
+    y_maj = oy_m + np.arange(math.floor((low[1] - oy_m) / maj_step) * maj_step, math.ceil((high[1] - oy_m) / maj_step) * maj_step + 0.1, maj_step)
+    x_min = ox_m + np.arange(math.floor((low[0] - ox_m) / min_step) * min_step, math.ceil((high[0] - ox_m) / min_step) * min_step + 0.1, min_step)
+    y_min = oy_m + np.arange(math.floor((low[1] - oy_m) / min_step) * min_step, math.ceil((high[1] - oy_m) / min_step) * min_step + 0.1, min_step)
     axis.xaxis.set_major_locator(FixedLocator(x_maj))
     axis.yaxis.set_major_locator(FixedLocator(y_maj))
     axis.xaxis.set_minor_locator(FixedLocator(x_min))
@@ -821,15 +1004,43 @@ def render_scene_bev(
     axis.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{int(round(v - oy_m))}"))
     axis.grid(which="major", color="#78909c", alpha=0.45, linewidth=0.8)
     axis.grid(which="minor", color="#b0bec5", alpha=0.30, linestyle="--", linewidth=0.5)
-    axis.set_xlabel("x from E0 (m, East)")
-    axis.set_ylabel("y from E0 (m, North)")
-    handles = [
-        Line2D([0], [0], color=EGO_HISTORY_COLOR, linewidth=3.0, label="EGO history 0-1.5s (E0..E3)"),
-        Line2D([0], [0], color=EGO_COLOR, linewidth=3.0, label=f"EGO path 1.5s+ (E4..E{end_frame})"),
-    ]
+    if ego_up:
+        axis.set_xlabel("x from E0 (m)   <- EGO LEFT   |   EGO RIGHT ->", fontweight="bold")
+        axis.set_ylabel("y from E0 (m)   ^ EGO FORWARD at t=0", fontweight="bold")
+        _ev0, _evv = ego_kin.get("speed_start_mps"), ego_kin.get("speed_violation_mps")
+        axis.text(ox_m, oy_m - 3.6, f"EGO {_ev0}->{_evv}m/s", fontsize=7.5, fontweight="bold", color="#b45309",
+                  ha="center", va="top", bbox=dict(boxstyle="round,pad=0.18", fc="white", ec="#eab308", alpha=0.9), zorder=15)
+        if culprit_track is not None:
+            for _ar in actor_records:
+                if _ar.get("track") == culprit_track and _ar.get("kinematics") and _ar["vehicle"] in actor_trajs and actor_trajs[_ar["vehicle"]]:
+                    _tp0 = actor_trajs[_ar["vehicle"]][0]
+                    _ok = _ar["kinematics"]
+                    axis.text(_tp0["x"], _tp0["y"] + 2.4, f"TARGET {_ok.get('speed_start_mps')}->{_ok.get('speed_violation_mps')}m/s",
+                              fontsize=7.5, fontweight="bold", color="#6b21a8", ha="center", va="bottom",
+                              bbox=dict(boxstyle="round,pad=0.18", fc="white", ec="#9333ea", alpha=0.9), zorder=15)
+                    break
+    else:
+        axis.set_xlabel("x from E0 (m, East)")
+        axis.set_ylabel("y from E0 (m, North)")
+    if end_frame == 0:
+        handles = [Patch(facecolor=EGO_HISTORY_COLOR, edgecolor="#a16207", alpha=0.45, label="EGO initial pose (E0)")]
+    else:
+        handles = [Line2D([0], [0], color=EGO_HISTORY_COLOR, linewidth=3.0, label=f"EGO history 0-1.5s (E0..E{min(3, end_frame)})")]
+        if end_frame > 3:
+            handles.append(Line2D([0], [0], color=EGO_COLOR, linewidth=3.0, label=f"EGO path 1.5s+ (E4..E{end_frame})"))
     if violation_frame is not None:
         handles.append(Line2D([0], [0], color=VIOLATION_EDGE, linewidth=2.5, label=f"EGO violation (F{violation_frame})"))
-    handles.append(Line2D([0], [0], color=OTHER_COLOR, linewidth=2.2, label=f"Other vehicles ({len(nearby)})"))
+    if end_frame > 3:
+        handles.append(Line2D([0], [0], color="#78909c", linewidth=2.2, label=f"Other vehicles 0-1.5s ({len(nearby)})"))
+        handles.append(Line2D([0], [0], color="#1e293b", linewidth=2.2, label="Other vehicles 1.5s+"))
+    else:
+        handles.append(Line2D([0], [0], color="#78909c", linewidth=2.2, label=f"Other vehicles ({len(nearby)})"))
+    if has_added_vehicle:
+        handles.append(Patch(facecolor=OTHER_COLOR, edgecolor="#000000", linewidth=2.2, alpha=0.42, label="Added vehicle (black border)"))
+    if culprit_track is not None:
+        handles.append(Patch(facecolor="#9333ea", edgecolor="#581c87", alpha=0.50, label="Collision vehicle (violation frame)"))
+    if curb_highlighted:
+        handles.append(Line2D([0], [0], color="#9333ea", linewidth=3.0, label="Violation curb / boundary"))
     if has_gs_coverage:
         handles.append(Patch(facecolor="#66bb6a", alpha=0.35, label="3DGS coverage"))
     if placeable_lanes:
@@ -872,6 +1083,8 @@ def render_scene_bev(
             "ego_bev_xy": (np.asarray(ego_points) - origin).tolist(),
         } if highlight_placeable_lanes else {}),
         "ego_kinematics": ego_kin,
+        "offroad_side": offroad_side,
+        "offroad_corners": offroad_corners,
         "nearby_vehicles": actor_records,
         "behind_only_count": behind_count,
         "eval_duration_s": round(frame_times[end_frame], 2),
@@ -895,10 +1108,21 @@ def _render_bev_and_kinematics(frames, tracks, raw_outcome, violation):
         resolved_outcome = raw_outcome
 
     end = violation if resolved_outcome == "collision" else min(violation + 1, len(frames) - 1)
+    _e0_xy = frames[0]["ego2global"]
+    _max_ego_r = max(
+        math.hypot(float(frames[i]["ego2global"][0][3]) - float(_e0_xy[0][3]),
+                   float(frames[i]["ego2global"][1][3]) - float(_e0_xy[1][3]))
+        for i in range(end + 1)
+    )
+    _src_radius = 50.0 if _max_ego_r > 28.0 else 35.0
     rendered = render_scene_bev(
         frames, tracks, end_frame=end, violation_frame=violation,
         margin_m=35.0, ahead_only=False, radius_m=NEARBY_RADIUS_M, dpi=120,
+        e0_radius_m=_src_radius, other_max_frames=end + 1, ego_up=True,
     )
+    if rendered.get("offroad_side"):
+        rendered["ego_kinematics"]["offroad_side"] = rendered["offroad_side"]
+        rendered["ego_kinematics"]["offroad_corners"] = rendered.get("offroad_corners") or []
     return (resolved_outcome, rendered["ego_kinematics"], rendered["nearby_vehicles"],
             rendered["bev_image"], rendered["trajectories_path"])
 
@@ -937,21 +1161,35 @@ def main():
     parser.add_argument("--max-frames", type=int, default=16)
     parser.add_argument("--highlight-placeable-lanes", action="store_true")
     parser.add_argument("--sample-root", default=None, help="Optional original scene sample directory for 3DGS coverage / placeable lanes when --frames-json is a baseline_frames.json cache.")
+    parser.add_argument("--e0-radius-m", type=float, default=None, help="Center BEV square on E0 with +/- radius meters.")
+    parser.add_argument("--other-max-frames", type=int, default=None, help="Draw only first K frames (e.g. 4 for 0-1.5s) of surrounding vehicles.")
+    parser.add_argument("--violation-step", type=int, default=None, help="Optional violation frame index to highlight in purple.")
     args = parser.parse_args()
     try:
         if args.frames_json:
-            frames = json.loads(Path(args.frames_json).read_text())
+            fp = Path(args.frames_json)
+            if fp.suffix == ".pkl":
+                import pickle as _pickle
+                frames = _pickle.loads(fp.read_bytes())
+            else:
+                frames = json.loads(fp.read_text())
             if not isinstance(frames, list) or len(frames) < 2:
-                raise FactsError(f"frames json holds fewer than 2 frames: {args.frames_json}")
+                raise FactsError(f"frames file holds fewer than 2 frames: {args.frames_json}")
             tracks = actor_sequences(frames)
             end_frame = min(args.max_frames - 1, len(frames) - 1)
+            v_frame = None
+            if args.violation_step is not None and 0 <= int(args.violation_step) < len(frames):
+                v_frame = int(args.violation_step)
+            v_suffix = f", violation=F{v_frame}" if v_frame is not None else ""
             rendered = render_scene_bev(
-                frames, tracks, end_frame=end_frame, violation_frame=None,
+                frames, tracks, end_frame=end_frame, violation_frame=v_frame,
                 margin_m=args.margin_m, ahead_only=True, radius_m=35.0, dpi=120,
                 out_bev_path=args.out_bev, out_traj_path=args.out_traj,
-                title=f"RETRIEVED REAL SCENE BEV: E0..E{end_frame} (0..{(frames[end_frame]['timestamp'] - frames[0]['timestamp'])/1e6:.1f}s)",
-                sample_root = Path(args.sample_root).expanduser().resolve() if args.sample_root else (Path(args.frames_json).resolve().parents[1]),
+                title=("STATIC BASE SCENE BEV (t=0, E0 + lanes + 3DGS)" if end_frame == 0 else f"ROLLOUT BEV: E0..E{end_frame} (0..{(frames[end_frame]['timestamp'] - frames[0]['timestamp'])/1e6:.1f}s{v_suffix})"),
+                sample_root = Path(args.sample_root).expanduser().resolve() if args.sample_root else (fp.resolve().parents[1]),
                 highlight_placeable_lanes=bool(args.highlight_placeable_lanes),
+                e0_radius_m=args.e0_radius_m,
+                other_max_frames=args.other_max_frames,
             )
             payload = {"status": "ok", "frame_count": len(frames), "eval_frames": end_frame + 1, **rendered}
         else:
@@ -967,5 +1205,4 @@ def main():
 
 
 if __name__ == "__main__":
-    from tools.tool01_failure_analyzer.structure_facts import main as canonical_main
-    canonical_main()
+    main()

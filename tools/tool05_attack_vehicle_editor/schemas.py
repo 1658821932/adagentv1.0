@@ -53,6 +53,12 @@ class Input(InputModel):
         description="Optional source failure BEV PNG path (auto-loaded from attack_input_ref when omitted).",
     )
 
+    # Autonomous Mode: let Tool 05 internal 4-tool coordinator freely combine delete_vehicles / edit_ego / add_attack_vehicle / verify_attack
+    autonomous_goal: Annotated[str, Field(min_length=1, max_length=1600)] | None = Field(
+        default=None,
+        description="High-level failure reproduction goal for Tool 05 internal autonomous editor (freely combines delete_vehicles, edit_ego, add_attack_vehicle with auto pre-sim, and verify_attack).",
+    )
+
     # Switch 0: Cleanly delete blocking dynamic vehicles (rigid_object_* only, zero-copy)
     delete_vehicle_tracks: list[NonEmptyStr] | None = Field(
         default=None,
@@ -117,8 +123,10 @@ class Input(InputModel):
     def check_switches(self):
         if self.attack_input_ref is None and self.scene_ref is None:
             raise ValueError("Provide attack_input_ref (from Tool 04) or explicit scene_ref.")
+        if self.autonomous_goal is not None:
+            return self
         if not self.edit_ego and not self.add_attack_vehicle and not self.delete_vehicle_tracks:
-            raise ValueError("At least one of edit_ego or add_attack_vehicle must be true.")
+            raise ValueError("Provide autonomous_goal, or set at least one of edit_ego / add_attack_vehicle / delete_vehicle_tracks.")
         if not self.edit_ego and any(
             v is not None for v in (self.ego_zone, self.ego_instruction, self.ego_target_speed_mps, self.ego_route)
         ):

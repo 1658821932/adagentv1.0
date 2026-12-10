@@ -134,10 +134,13 @@ def run(input_data: dict) -> dict:
                 "rel_lon_m": nv.get("rel_lon_at_start_m"),
                 "rel_lat_m": nv.get("rel_lat_at_start_m"),
             })
+    n_nearby = len(rendered.get("nearby_vehicles") or [])
     static_summary = {
         "source_ego_speed_start_mps": src_ego_v0,
         "base_ego_speed_start_mps": base_ego_v0,
-        "nearby_vehicles_t0": len(rendered.get("nearby_vehicles") or []),
+        "nearby_vehicles_t0": n_nearby,
+        "deletable_nearby_count": len(deletable_nearby),
+        "static_non_deletable_count": max(0, n_nearby - len(deletable_nearby)),
         "deletable_nearby_vehicles_t0": deletable_nearby,
     }
     evidence_dict = {

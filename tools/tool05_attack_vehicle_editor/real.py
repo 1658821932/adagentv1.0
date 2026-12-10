@@ -407,6 +407,40 @@ def run(input_data: dict) -> dict:
                 f"scene_ref must be a dict with frames_path (got {type(scene_ref).__name__}); omit scene_ref when passing attack_input_ref from Tool 04.",
             )
 
+        if data.autonomous_goal is not None:
+            from tools.tool05_attack_vehicle_editor.internal_orchestrator import run_autonomous_edit
+            base_bev = None
+            if data.attack_input_ref:
+                _ref_obj = json.loads(Path(data.attack_input_ref).expanduser().read_text(encoding="utf-8"))
+                base_bev = (_ref_obj.get("result") or _ref_obj).get("retrieved_bev_image")
+            auto_out = run_autonomous_edit(
+                scene_ref=scene_ref,
+                goal_instruction=data.autonomous_goal,
+                reference_bev_image=ref_bev,
+                base_bev_image=base_bev,
+                ego_reference_frames_path=data.ego_reference_frames_path,
+                timeout=data.timeout,
+                llm_client=llm_client,
+            )
+            if auto_out.get("status") != "completed" or not auto_out.get("result"):
+                n_steps = len(auto_out.get("trace") or [])
+                raise EditingError(
+                    "autonomous_edit_unable_to_complete",
+                    f"Tool 05 autonomous edit did not produce a valid scene (steps={n_steps}).",
+                )
+            return {
+                "status": "success",
+                "tool": "attack_vehicle_editor",
+                "result": auto_out["result"],
+                "meta": {
+                    "mode": "autonomous_4tool",
+                    "deleted_tracks": auto_out.get("deleted_tracks"),
+                    "target_track": auto_out.get("target_track"),
+                    "last_verify": auto_out.get("last_verify"),
+                    "trace": auto_out.get("trace"),
+                },
+            }
+
         frames_path = Path(scene_ref["frames_path"]).expanduser()
         deleted_tracks_info = None
         if data.delete_vehicle_tracks:
