@@ -41,9 +41,12 @@ class AttackPlanOption(InputModel):
 
 
 class EgoHistoryRoute(InputModel):
-    end_xy_m: Annotated[list[float], Field(min_length=2, max_length=2)] = Field(description='Ego rear-axle [x,y] at 1.5s in scene-local metres. The recorded initial state is fixed.')
-    end_yaw_rad: float | None = Field(default=None, description='Optional end heading in scene-local radians.')
-    end_speed_mps: Annotated[float, Field(ge=0)] | None = Field(default=None, description='Optional continuous rear-axle speed at 1.5s.')
+    start_xy_m: Annotated[list[float], Field(min_length=2, max_length=2)] | None = Field(default=None, description='Optional new ego rear-axle [x,y] at t=0 in scene-local metres. Omit to keep recorded t=0 position.')
+    start_yaw_rad: float | None = Field(default=None, description='Optional new ego heading at t=0 in scene-local radians. Omit to keep recorded t=0 heading.')
+    start_speed_mps: Annotated[float, Field(ge=0)] | None = Field(default=None, description='Optional new ego speed at t=0 (m/s). Omit to keep recorded t=0 speed.')
+    end_xy_m: Annotated[list[float], Field(min_length=2, max_length=2)] = Field(description='Ego rear-axle [x,y] at 1.5s in scene-local metres.')
+    end_yaw_rad: float | None = Field(default=None, description='Optional end heading at 1.5s in scene-local radians.')
+    end_speed_mps: Annotated[float, Field(ge=0)] | None = Field(default=None, description='Optional continuous rear-axle speed at 1.5s (m/s).')
     via_xy_m: Annotated[list[float], Field(min_length=2, max_length=2)] | None = Field(default=None, description='Optional intermediate rear-axle point.')
     via_time_s: Annotated[float, Field(gt=0, lt=1.5)] | None = Field(default=None, description='Optional time for the intermediate point. Omit to allow any time inside the prefix.')
     connector_id: NonEmptyStr | None = Field(default=None, description='Optional scene-map connector used as route guidance.')

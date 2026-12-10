@@ -1,25 +1,21 @@
-"""Tool purpose, invocation context and workflow handoff; fields come from Schema."""
+"""Tool 05 purpose, invocation context and workflow handoff; fields come from Schema."""
 from tools.llm_runtime import make_description
 from .schemas import Input, Output
 
 DESCRIPTION = make_description(
-    name='attack_vehicle_editor',
-    description='Edit one attack vehicle and export the accepted frozen scene.',
-    when_to_use='Apply a vehicle-edit strategy to a retrieved scene.',
+    name="attack_vehicle_editor",
+    description="纯粹的原子场景编辑工具（全链路唯一内置 SubAgent 搜索的工具）：支持 edit_ego（修改自车 0-1.5s 速度或起终点位姿）与 add_attack_vehicle（在当前待测策略真实闭环自车轨迹上搜索并新增攻击车），不内置黑盒仿真，把每步反馈与自纠错权完整交还主 Agent。",
+    when_to_use="1) 只改自车或先改自车：看完 Tool 04 静态 BEV 后直接调 edit_ego=true；2) 新增攻击车：先用 Tool 06 跑一次当前策略闭环拿到真实自车闭环 BEV 与 ego_sim_frames_path，主 Agent 看完闭环 BEV 确认无偏差后，再带 ego_reference_frames_path 与 attack_zone 调 add_attack_vehicle=true。",
     input_model=Input,
     output_model=Output,
-    handoff={'input': 'For a ready tool04 result (two-vehicle add_vehicle/edit_existing or single-vehicle ego_only), prefer passing attack_input_ref=<saved edit_planner output.json path> (plus only overridden fields such as prepare_ego_history, ego_history_target_speed_mps, or revision_feedback) instead of hand-copying nested dicts. Tool04 produces a locked add_vehicle (with maneuver=stationary|moving and canonical native asset), edit_existing (with validated target_track), or ego_only handoff, plus constraints (no_ego_contact_until_s=3.0 for dual-vehicle, target_window_s=null), reference_kinematics and reference_bev_image: preserve them unchanged. Tool05 focuses on fast geometric/kinematic/road-surface attack editing (or Stage A ego-history speed editing in ego_only mode); closed-loop VADv2 verification and RL reward collection are handled downstream by policy_runner (tool06). On outer-loop retry after policy_runner reports score >= 0.5 or first_violation_step < 6, adjust prepare_ego_history / ego_history_target_speed_mps (and supply policy_behavior_summary in revision_feedback.evidence when revising a dual-vehicle attack). Pass reuse_completed_from only when recovery feedback supplies a completed object-selection checkpoint.', 'output': 'Returns a frozen edited scene plus trajectory and simulation_input package for policy_runner (tool06). Completion covers geometric, kinematic, road-surface and task checks (or Stage A ego-history export for ego_only). Tool06 evaluates this frozen package directly for VADv2 closed-loop scoring and RLFT data collection.'},
+    handoff={
+        "input": "传入 Tool 04 的 output.json 作为 attack_input_ref，按需设置 edit_ego 或 add_attack_vehicle；add_attack_vehicle=true 时必须传入前一步 Tool 06 返回的 ego_reference_frames_path。",
+        "output": "completed 时将 simulation_input 交给 policy_runner (Tool 06) 跑闭环并看回放 BEV 做决策/自纠错；unable_to_complete 时按返回原因调整参数或换底场景。",
+    },
     rules=[
-        'Internal selection receives a time-labelled conflict map and can preview1..3 initial hypotheses per cheap batch (at most6 evaluated hypotheses cumulatively) before committing an actor/placement. Hypothetical slower/coasting/braking paths are diagnostics, not VAD predictions or qualified expert trajectories. Exact-version VAD feedback uses fixed initial-ego coordinates and overlays actual motion with the reference route.',
-        'New runs may edit at any scene time from 0s. No implicit 3-second edit or attack-event delay applies. Existing and added actors can create a bounded initial-position/optional-yaw-adjusted candidate version through internal tools; this is not an in-trajectory teleport and requires regenerated/rigidly transformed motion, all checks and exact-version VAD evidence. Obey explicit task windows and user-owned requirements.',
-        'A success envelope may contain status=unable_to_complete: no frozen scene exists and PDM/ego editing cannot run on it. Return the measured reasons so the caller can revise its upstream plan (target, scene or requirement) and retry. Only status=completed provides a frozen scene.',
-        'Stage A optionally edits the 0-1.5s ego history locally with zero extra model calls when prepare_ego_history=true (using ego_history_target_speed_mps or ego_history_route), subject to physical acceleration limit |a| <= 6.0 m/s^2 (roughly +/-4 m/s from the base scene original speed; larger speed mismatches should switch base scene). For two-vehicle attacks, tool04 defaults to prepare_ego_history=false so Stage B aligns with the cached policy simulation trajectory; for ego_only, tool04 enables prepare_ego_history=true whenever the base scene has PDM >= 0.5 or is uncached. On outer-loop retry with prepare_ego_history=true, Stage A freezes the new ego history first and Stage B plans against the updated ego trajectory.',
-        'For an explicit short ego path, supply ego_history_route with end_xy_m at 1.5s in the initial ego frame (rear axle), plus optional end_yaw_rad, end_speed_mps, via_xy_m, via_time_s and connector_id. Start position, heading and motion come from the recorded scene. This uses the same bicycle integrator as other-actor editing.',
-        'For auto, supply 1..3 coarse plan_options and a real vehicle asset up front when available; options are suggestions, not hard acceptance gates. The SubAgent may switch object/operation twice inside the same cumulative API, constructor and action budgets. Explicit edit_existing/add_vehicle requests remain binding.',
-        'For edit_existing, supply an evidenced target_track or let the backend select it from annotations. For add_vehicle, provide the asset, dimensions and maneuver (stationary or moving) required by input_schema.',
-        'The SubAgent requires sampled reference target-body contact inside 1.5–7.5s in both dense and native-replay geometry along with road-surface, turn-intent, and no-precontact-stall checks; closed-loop VADv2 evaluation and 8192-vocab RL reward collection are executed downstream by tool06 policy_runner.',
-        'On editing_backend_not_configured, return the missing-backend evidence instead of inventing an attack; the caller decides the remedy.',
-        'No legacy PDM planner self-check is available. Closed-loop VADv2 scoring, target collision, and drivable-area compliance are evaluated downstream by policy_runner (tool06).',
-        'A frozen scene without simulation_input is not an executable WorldEngine package.',
+        "Tool 05 不偷偷跑闭环仿真；所有闭环仿真由主 Agent 显式调 Tool 06 完成并亲眼看回放 BEV 自纠错。",
+        "只有新增攻击车（add_attack_vehicle=true）之前才必须先用 Tool 06 跑当前策略闭环拿到 ego_reference_frames_path；单车改自车直接 edit_ego=true 后进 Tool 06 评测。",
+        "自车与攻击车采用统一范式：主 Agent 只需给粗略范围圈（ego_zone / attack_zone）+ 高层意图（ego_instruction / attack_instruction），Tool 05 内部 SubAgent 自由搜索位姿与轨迹并通过物理硬校验（不强制锁死车道中心线，支持靠右起步汇入中间、换道、偏置等动作）；只沿原车道调速则仅传 ego_target_speed_mps。",
+        "不提供 edit_existing。",
     ],
 )

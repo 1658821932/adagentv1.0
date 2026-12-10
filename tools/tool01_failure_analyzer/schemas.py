@@ -16,7 +16,7 @@ class Input(InputModel):
     )
     timeout: PositiveInt = Field(
         default=300,
-        description="Total analysis budget in seconds covering data extraction, BEV rendering, and model calls.",
+        description="Total analysis budget in seconds covering deterministic data extraction and BEV/camera rendering.",
     )
 
 
@@ -29,10 +29,8 @@ class Output(OutputModel):
     bev_image: str = Field(default="", description="Path to the rendered BEV overview PNG.")
     camera_grid_image: str = Field(default="", description="Path to the 8-camera pre-violation contact sheet JPG.")
     failure: dict[str, Any] = Field(
-        description="Failure verdict and script: outcome (collision / road_departure), "
-                    "failure_driver (collision_with_vehicle / collision_non_vehicle / "
-                    "departure_by_other / departure_ego_only), target_track, target_class, "
-                    "map_context, ego_behavior, other_behavior, and summary.",
+        description="Objective failure facts: outcome (collision / road_departure), "
+                    "target_track, target_class, and nearby_tracks.",
     )
     kinematics: dict[str, Any] = Field(
         description="Deterministic physical measurements: ego, other (or null), and trajectory_ref.",

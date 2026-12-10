@@ -7,12 +7,12 @@ import json
 FIELDS = {
     "failure_analyzer": ("token","result_path","report_path","violation_step","simulation","map_location","evidence_dir","bev_image","camera_grid_image","failure","kinematics",
                          "environment","verification"),
-    "scene_instance_generator": ("target_scene","failure_context","kinematics","source_bev_image","candidates"),
+    "scene_instance_generator": ("minimal_script","failure_context","kinematics","source_bev_image","candidates"),
     "video_retriever": ("video_path","source_file","source_segment","match_score","mode","candidate_id"),
-    "edit_planner": ("suitability","reasons","scene_id","scene_token","candidate_id","target_scene",
-                     "failure_context","checks","target_window_s","adapted_plan","retrieval_suggestion","retrieved_bev_image","attack_input"),
-    "attack_vehicle_editor": ("status","stage","mode","run_dir","scene_id","scene_token","operation","plan_choice","shared_history","target_track","selected_candidate_id","frozen_scene_path","frames_path","trajectory_path","provenance_path","submission_path","simulation_input","native_export","rendered_videos"),
-    "policy_runner": ("result_dir","policy_result","collision_report","evaluation_scope","pdm_subscores","policy_behavior_summary","ego_sim_frames_path","rollout_dir","reward_dir","candidate_rewards_present","rlft_training_data","rlft_data_report","pdm_challenge","startup_timing_report"),
+    "edit_planner": ("scene_id","scene_token","candidate_id","minimal_script","failure_context",
+                     "source_bev_image","retrieved_bev_image","static_summary","attack_input"),
+    "attack_vehicle_editor": ("status","stage","mode","run_dir","scene_id","scene_token","operation","plan_choice","shared_history","target_track","selected_candidate_id","frozen_scene_path","frames_path","trajectory_path","provenance_path","submission_path","simulation_input","native_export","rendered_videos","searched_ego_route","planned_zones_bev_image"),
+    "policy_runner": ("result_dir","policy_result","collision_report","evaluation_scope","pdm_subscores","policy_behavior_summary","ego_sim_frames_path","rollout_bev_image","rollout_dir","reward_dir","candidate_rewards_present","rlft_training_data","rlft_data_report","rlft_annotations","vocab_solvability","pdm_challenge","startup_timing_report"),
     "failure_case_filter": ("is_failure_case","pdm_scores_file","scene_count","failure_cases","scene_results","rollout_bev_image","keyframe_grid_image"),
     "policy_trainer": ("checkpoint","training_mode","log_path","training_audit","data_preparation","work_dir","epochs","final_loss","training_config","export_dir"),
 }
@@ -61,7 +61,7 @@ def summarize(tool, payload):
     elif tool=="edit_planner":
         evidence=payload.get("evidence")
         if isinstance(evidence,dict):
-            result["evidence"]=pick(evidence,("missing_resources","render_error","source_bev_image","retrieved_bev_image","eval_frames","ahead_or_side_vehicle_count","behind_only_vehicle_count","ego_speed_alignment"))
+            result["evidence"]=pick(evidence,("source_bev_image","retrieved_bev_image","static_summary"))
     elif tool == "attack_vehicle_editor":
         if "checks" in payload:
             result["checks"]=check_view(payload["checks"])
@@ -201,3 +201,236 @@ def replace_references(tool,args,references):
         if matches:
             args[field]=reference
             return
+
+
+# ============================================================================
+# Conversational Context Layer (piagent-style projection + token compaction)
+# ============================================================================
+
+import base64
+import mimetypes
+import os
+
+COMPACTION_SUMMARY_PREFIX = (
+    "The conversation history before this point was compacted into the following summary:\n\n<summary>\n"
+)
+COMPACTION_SUMMARY_SUFFIX = "\n</summary>"
+
+DEFAULT_CONTEXT_WINDOW = int(os.getenv("ADAGENT_CONTEXT_WINDOW", "128000"))
+DEFAULT_RESERVE_TOKENS = int(os.getenv("ADAGENT_COMPACT_RESERVE", "16384"))
+DEFAULT_KEEP_RECENT_TOKENS = int(os.getenv("ADAGENT_COMPACT_KEEP_RECENT", "24000"))
+
+
+def extract_step_images(tool: str, result: dict) -> list[tuple[str, str]]:
+    """Return [(label, existing_file_path)] for visual tools (T01/T04/T06/T07)."""
+    if not isinstance(result, dict) or result.get("status") != "success":
+        return []
+    payload = result.get("result") if isinstance(result.get("result"), dict) else {}
+    specs: list[tuple[str, str | None]] = []
+    if tool == "failure_analyzer":
+        specs = [
+            ("source_failure_bev", payload.get("bev_image")),
+            ("source_camera_grid", payload.get("camera_grid_image")),
+        ]
+    elif tool == "edit_planner":
+        ev = payload.get("evidence") if isinstance(payload.get("evidence"), dict) else {}
+        specs = [
+            ("source_failure_bev", ev.get("source_bev_image")),
+            ("retrieved_base_bev", payload.get("retrieved_bev_image") or ev.get("retrieved_bev_image")),
+        ]
+    elif tool == "policy_runner":
+        specs = [("rollout_bev", payload.get("rollout_bev_image"))]
+    elif tool == "failure_case_filter":
+        specs = [
+            ("rollout_bev", payload.get("rollout_bev_image")),
+            ("edited_keyframes", payload.get("keyframe_grid_image")),
+        ]
+    images: list[tuple[str, str]] = []
+    for label, raw in specs:
+        if not raw:
+            continue
+        path = Path(str(raw))
+        if path.is_file():
+            images.append((label, str(path)))
+    return images
+
+
+def _encode_image_part(path: Path) -> dict:
+    mime = mimetypes.guess_type(path.name)[0] or "image/png"
+    b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+    return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}
+
+
+def format_tool_result(tool: str, result: dict, result_ref: str | None = None) -> str:
+    """Format a tool result cleanly for append-only role=tool messages, always keeping result_ref."""
+    if not isinstance(result, dict):
+        return json.dumps({"result": result, **({"result_ref": str(result_ref)} if result_ref else {})}, ensure_ascii=False)
+    status = result.get("status")
+    if status != "success":
+        out = dict(result)
+        if result_ref:
+            out["result_ref"] = str(result_ref)
+        return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+    inner = result.get("result")
+    summarized = summarize(tool, inner) if isinstance(inner, dict) else inner
+    out: dict = {"status": "success", "tool": tool, "result": summarized}
+    if result_ref:
+        out["result_ref"] = str(result_ref)
+    hint = HANDOFF_HINTS.get(tool)
+    if hint:
+        out["handoff_hint"] = hint
+    return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+
+
+def _estimate_entry_tokens(entry: dict) -> int:
+    """Conservative chars/4 token heuristic (matching piagent compaction)."""
+    chars = len(json.dumps(entry, ensure_ascii=False))
+    img_bonus = 1200 * len(entry.get("images") or [])
+    return max(1, chars // 4) + img_bonus
+
+
+def estimate_context_tokens(session) -> int:
+    """Estimate current active context tokens using last assistant usage + trailing heuristic."""
+    comp_summary, active = session.active_slice()
+    last_tokens, last_idx = session.last_usage_info()
+    if last_tokens is not None and last_idx is not None:
+        trailing = sum(_estimate_entry_tokens(e) for e in active[last_idx + 1 :])
+        return last_tokens + trailing
+    total = (len(comp_summary) // 4) if comp_summary else 0
+    return total + sum(_estimate_entry_tokens(e) for e in active)
+
+
+def project_to_llm_messages(system_prompt: str, session) -> list[dict]:
+    """Project SessionManager active slice into API-ready multi-turn messages with clean image lifecycle.
+
+    Image policy:
+      - Always pin `source_failure_bev` alongside the latest visual step's images for side-by-side comparison.
+      - Older steps' images are NOT re-encoded as base64 (dehydrated to text paths only).
+      - Images are attached in a lightweight trailing `user` visual-observation message for broad OpenAI/MiniMax compatibility.
+    """
+    comp_summary, active = session.active_slice()
+    messages: list[dict] = [{"role": "system", "content": system_prompt}]
+    if comp_summary:
+        messages.append({
+            "role": "user",
+            "content": COMPACTION_SUMMARY_PREFIX + comp_summary + COMPACTION_SUMMARY_SUFFIX,
+        })
+
+    # Find the latest tool_result index that carries visual evidence
+    latest_img_idx = None
+    for i in range(len(active) - 1, -1, -1):
+        if active[i].get("type") == "tool_result" and active[i].get("images"):
+            latest_img_idx = i
+            break
+
+    for idx, entry in enumerate(active):
+        etype = entry.get("type")
+        if etype == "user":
+            messages.append({"role": "user", "content": entry.get("content", "")})
+        elif etype == "assistant":
+            msg = dict(entry.get("message") or {"role": "assistant", "content": ""})
+            messages.append(msg)
+        elif etype == "tool_result":
+            messages.append({
+                "role": "tool",
+                "tool_call_id": entry["tool_call_id"],
+                "content": entry.get("content", "{}"),
+            })
+            if idx == latest_img_idx:
+                parts: list[dict] = []
+                step_imgs = [(lbl, Path(pth)) for lbl, pth in (entry.get("images") or []) if Path(pth).is_file()]
+                seen_labels = {lbl for lbl, _ in step_imgs}
+                # Pin source_failure_bev whenever available and not already in step_imgs
+                if session.source_failure_bev and "source_failure_bev" not in seen_labels:
+                    src_p = Path(session.source_failure_bev)
+                    if src_p.is_file():
+                        parts.append({"type": "text", "text": "[Visual Evidence: source_failure_bev (pinned reference)]"})
+                        parts.append(_encode_image_part(src_p))
+                for lbl, img_p in step_imgs:
+                    parts.append({"type": "text", "text": f"[Visual Evidence: {lbl}]"})
+                    parts.append(_encode_image_part(img_p))
+                if parts:
+                    messages.append({"role": "user", "content": parts})
+
+    return messages
+
+
+def compact_if_needed(
+    session,
+    llm_client,
+    *,
+    context_window: int = DEFAULT_CONTEXT_WINDOW,
+    reserve_tokens: int = DEFAULT_RESERVE_TOKENS,
+    keep_recent_tokens: int = DEFAULT_KEEP_RECENT_TOKENS,
+) -> bool:
+    """Compact older turns into a structured summary when estimated tokens exceed budget."""
+    tokens_before = estimate_context_tokens(session)
+    if tokens_before <= max(16000, context_window - reserve_tokens):
+        return False
+
+    comp_summary, active = session.active_slice()
+    if len(active) < 6:
+        return False
+
+    # Walk backward to keep ~keep_recent_tokens, cutting only at a safe assistant or user boundary
+    kept_tokens = 0
+    cut_idx = None
+    for i in range(len(active) - 1, 0, -1):
+        kept_tokens += _estimate_entry_tokens(active[i])
+        if kept_tokens >= keep_recent_tokens and active[i].get("type") in ("assistant", "user"):
+            cut_idx = i
+            break
+    if cut_idx is None or cut_idx < 2:
+        return False
+
+    to_compact = active[:cut_idx]
+    first_kept_id = active[cut_idx]["id"]
+
+    # Build concise transcript for summarization (no base64)
+    lines = []
+    if comp_summary:
+        lines.append(f"[Previous summary]\n{comp_summary}")
+    for e in to_compact:
+        t = e.get("type")
+        if t == "user":
+            lines.append(f"USER: {e.get('content', '')[:1200]}")
+        elif t == "assistant":
+            m = e.get("message") or {}
+            calls = m.get("tool_calls") or []
+            call_desc = ", ".join(
+                f"{c.get('function', {}).get('name')}({str(c.get('function', {}).get('arguments', ''))[:300]})"
+                for c in calls
+            )
+            lines.append(f"ASSISTANT: {str(m.get('content') or '')[:300]} | calls=[{call_desc}]")
+        elif t == "tool_result":
+            lines.append(
+                f"TOOL({e.get('tool_name')}, err={e.get('is_error')}, ref={e.get('result_ref')}): "
+                f"{str(e.get('content', ''))[:1000]}"
+            )
+
+    summary_prompt = [
+        {
+            "role": "system",
+            "content": (
+                "Summarize the earlier agent trajectory concisely for continuation. "
+                "MUST preserve: (1) original task and failure diagnosis (minimal_script, failure_driver), "
+                "(2) all exact file paths / result_ref values needed for downstream tools, "
+                "(3) excluded/unsuitable base scene tokens and why, "
+                "(4) key visual observations and closed-loop metrics from earlier attempts."
+            ),
+        },
+        {"role": "user", "content": "\n".join(lines)},
+    ]
+    try:
+        summary_text = llm_client.chat(summary_prompt).strip()
+    except Exception:
+        return False
+    if not summary_text:
+        return False
+
+    session.append_compaction(
+        summary=summary_text,
+        first_kept_entry_id=first_kept_id,
+        tokens_before=tokens_before,
+    )
+    return True

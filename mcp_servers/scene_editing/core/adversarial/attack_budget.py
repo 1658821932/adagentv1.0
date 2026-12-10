@@ -23,7 +23,7 @@ def constructor_budget_path(run_dir):
 
 class BudgetedArchive:
     """Keep request count/time across fresh backend processes; no credentials stored."""
-    def __init__(self, archive, output, max_requests=18, max_api_seconds=900):
+    def __init__(self, archive, output, max_requests=40, max_api_seconds=1200):
         self.archive=archive
         self.path=Path(os.getenv('ADVERSARIAL_ATTACK_SESSION') or AUTO_SESSION_ROOT.get() or str(output))/'api-budget.json'
         self.max_requests=max_requests

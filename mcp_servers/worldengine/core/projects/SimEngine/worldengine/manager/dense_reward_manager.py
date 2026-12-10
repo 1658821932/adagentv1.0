@@ -45,7 +45,8 @@ def wrap_to_pi(theta):
 class DenseRewardManager(BaseManager):
     """Manager for evaluating autonomous driving system performance metrics"""
     
-    PRIORITY = 20 
+    # Run after MetricManager (PRIORITY=20) so closed-loop scene PDM score is available at the final step.
+    PRIORITY = 25
 
     def __init__(self):
         super(DenseRewardManager, self).__init__()
@@ -104,6 +105,17 @@ class DenseRewardManager(BaseManager):
             )
         )
         self.rear_axle_to_center = 1.461
+        self._only_on_failure = os.getenv("ADAGENT_DENSE_REWARD_ONLY_ON_FAILURE", "true").strip().lower() not in (
+            "0",
+            "false",
+            "off",
+            "no",
+        )
+        try:
+            self._failure_threshold = float(os.getenv("ADAGENT_PDM_FAILURE_THRESHOLD", "0.5"))
+        except ValueError:
+            self._failure_threshold = 0.5
+        self._deferred_steps: List[Dict[str, Any]] = []
 
     def before_reset(self):
         """Reset all metrics"""
@@ -127,6 +139,7 @@ class DenseRewardManager(BaseManager):
         self.traffic_light_data_list = []
         self._cached_roadblock_ids = []
         self.route_roadblock_dict = {}  
+        self._deferred_steps = []
 
 
     def after_reset(self):
@@ -186,33 +199,54 @@ class DenseRewardManager(BaseManager):
             detection_tracks = self.converter.convert_to_detections_tracks_from_agent_input(self.current_step)
             self.detection_tracks_list.append(detection_tracks)
         
-        if self.current_step >= self.num_history - 1: 
-            pdm_results = self.compute_pdm_scores(pdm_closed_trajectory)
-            pkl_filename = f"{self.current_scene['id']}_step_{self.current_step}_scores.pkl"
-            pkl_path = os.path.join(self.engine.global_config['data_output_dir'], "pdms_pkl", pkl_filename)
-
-            os.makedirs(os.path.dirname(pkl_path), exist_ok=True)
-            # IL_plan_idx
-            self._convert_trajectory()
-            target_traj = self._traj_info[SD.POSITION][self.current_step + 1 : self.current_step + self.engine.global_config['reward_sampling_poses'] + 1, :2] # TODO: transform to current ego state
-            target_traj = target_traj - self.agent.current_position
-            target_point = self._traj_info[SD.POSITION][self.current_step + 1, :2]
-            all_traj_points = self.center_traj[:, ::5, :2]
-            all_traj_points = all_traj_points[:,1,:2]
-            losses = np.sum((all_traj_points - target_point) ** 2, axis=1)  # shape: [8192]
-            best_idx = np.argmin(losses)
-            pdm_results.update({
-                'IL_plan_idx': best_idx,
-                'target_traj': target_traj
-            })
-
-            with open(pkl_path, 'wb') as f:
-                pickle.dump(pdm_results, f)
-            
-            if not hasattr(self, 'pkl_paths_list'):
-                self.pkl_paths_list = []
-            self.pkl_paths_list.append(pkl_path)
-            self.save_pkl_paths()
+        if self.current_step >= self.num_history - 1:
+            if not self._only_on_failure:
+                self._compute_and_save_step(
+                    step_idx=self.current_step,
+                    pdm_closed_trajectory=pdm_closed_trajectory,
+                    planner_input=self.planner_input,
+                    planner_initialization=planner_initialization,
+                    cached_roadblock_ids=list(self._cached_roadblock_ids),
+                    ego_position=np.array(self.agent.current_position, copy=True),
+                    rear_position=np.array(self.agent.rear_vehicle.current_position, copy=True),
+                    current_heading=float(self.agent.current_heading),
+                )
+            else:
+                self._deferred_steps.append({
+                    "step": self.current_step,
+                    "pdm_closed_trajectory": pdm_closed_trajectory,
+                    "planner_input": self.planner_input,
+                    "planner_initialization": planner_initialization,
+                    "cached_roadblock_ids": list(self._cached_roadblock_ids),
+                    "ego_position": np.array(self.agent.current_position, copy=True),
+                    "rear_position": np.array(self.agent.rear_vehicle.current_position, copy=True),
+                    "current_heading": float(self.agent.current_heading),
+                })
+                if self.current_step == self.num_history + self.num_future - 1:
+                    scene_score = self._current_scene_pdm_score()
+                    scene_id = self.current_scene.get("id") or self.current_scene.get("token")
+                    if scene_score is None or scene_score < self._failure_threshold:
+                        logger.info(
+                            f"Scene {scene_id} failed (PDM={scene_score}); computing deferred 8192-vocab dense rewards "
+                            f"for {len(self._deferred_steps)} steps."
+                        )
+                        for snap in self._deferred_steps:
+                            self._compute_and_save_step(
+                                step_idx=snap["step"],
+                                pdm_closed_trajectory=snap["pdm_closed_trajectory"],
+                                planner_input=snap["planner_input"],
+                                planner_initialization=snap["planner_initialization"],
+                                cached_roadblock_ids=snap["cached_roadblock_ids"],
+                                ego_position=snap["ego_position"],
+                                rear_position=snap["rear_position"],
+                                current_heading=snap["current_heading"],
+                            )
+                    else:
+                        logger.info(
+                            f"Skipping deferred 8192-vocab dense rewards for non-failure scene {scene_id} "
+                            f"(PDM={scene_score:.4f} >= {self._failure_threshold:.2f})."
+                        )
+                    self._deferred_steps = []
 
             # # IL_plan_idx
             # self._convert_trajectory()
@@ -604,7 +638,87 @@ class DenseRewardManager(BaseManager):
         
         return interpolated_obs
 
-    def _convert_trajectory(self):
+    def _current_scene_pdm_score(self):
+        """Read current scene's closed-loop PDM score computed earlier by MetricManager."""
+        metric_mgr = self.engine.managers.get("metric_manager")
+        if metric_mgr is None:
+            return None
+        rows = getattr(metric_mgr, "pdm_scores_list", None) or []
+        if not rows:
+            return None
+        cur_tok = (self.current_scene or {}).get("token")
+        matched = None
+        if cur_tok is not None:
+            for row in reversed(rows):
+                if row.get("token") == cur_tok:
+                    matched = row
+                    break
+        if matched is None:
+            matched = rows[-1]
+        raw_score = matched.get("score")
+        if raw_score is None:
+            return None
+        try:
+            val = float(raw_score)
+            return val if np.isfinite(val) else None
+        except (TypeError, ValueError):
+            return None
+
+    def _compute_and_save_step(
+        self,
+        *,
+        step_idx: int,
+        pdm_closed_trajectory,
+        planner_input,
+        planner_initialization,
+        cached_roadblock_ids,
+        ego_position,
+        rear_position,
+        current_heading: float,
+    ) -> None:
+        """Compute and serialize 8192-vocab PDM scores for one rollout step."""
+        prev_step = self.current_step
+        prev_input = self.planner_input
+        prev_roadblocks = self._cached_roadblock_ids
+        try:
+            self.current_step = step_idx
+            self.planner_input = planner_input
+            self._cached_roadblock_ids = cached_roadblock_ids
+            self._pdm_closed.initialize(planner_initialization)
+            self._map_api = planner_initialization["map_api"]
+
+            pdm_results = self.compute_pdm_scores(pdm_closed_trajectory)
+            pkl_filename = f"{self.current_scene['id']}_step_{step_idx}_scores.pkl"
+            pkl_path = os.path.join(self.engine.global_config['data_output_dir'], "pdms_pkl", pkl_filename)
+
+            os.makedirs(os.path.dirname(pkl_path), exist_ok=True)
+            # IL_plan_idx
+            self._convert_trajectory(rear_position=rear_position, current_heading=current_heading)
+            target_traj = self._traj_info[SD.POSITION][step_idx + 1 : step_idx + self.engine.global_config['reward_sampling_poses'] + 1, :2]
+            target_traj = target_traj - ego_position
+            target_point = self._traj_info[SD.POSITION][step_idx + 1, :2]
+            all_traj_points = self.center_traj[:, ::5, :2]
+            all_traj_points = all_traj_points[:,1,:2]
+            losses = np.sum((all_traj_points - target_point) ** 2, axis=1)  # shape: [8192]
+            best_idx = np.argmin(losses)
+            pdm_results.update({
+                'IL_plan_idx': best_idx,
+                'target_traj': target_traj
+            })
+
+            with open(pkl_path, 'wb') as f:
+                pickle.dump(pdm_results, f)
+
+            if not hasattr(self, 'pkl_paths_list'):
+                self.pkl_paths_list = []
+            self.pkl_paths_list.append(pkl_path)
+            self.save_pkl_paths()
+        finally:
+            self.current_step = prev_step
+            self.planner_input = prev_input
+            self._cached_roadblock_ids = prev_roadblocks
+
+    def _convert_trajectory(self, rear_position=None, current_heading=None):
         """
         Convert 8192 raw trajectories to waypoints format using PyTorch
         """
@@ -617,14 +731,16 @@ class DenseRewardManager(BaseManager):
         human_heading = human_traj[:, :, 2]
         human_xy = human_traj[:, :, :2]
         
-        ego2local_translation = torch.tensor(self.agent.rear_vehicle.current_position, device=self.device, dtype=dtype)
+        rear_pos = self.agent.rear_vehicle.current_position if rear_position is None else rear_position
+        heading_val = self.agent.current_heading if current_heading is None else float(current_heading)
+        ego2local_translation = torch.tensor(rear_pos, device=self.device, dtype=dtype)
         ego2local_rotation = torch.tensor([
-            [np.cos(self.agent.current_heading), -np.sin(self.agent.current_heading)],
-            [np.sin(self.agent.current_heading), np.cos(self.agent.current_heading)]
+            [np.cos(heading_val), -np.sin(heading_val)],
+            [np.sin(heading_val), np.cos(heading_val)]
         ], device=self.device, dtype=dtype)
         
         local_traj = torch.matmul(human_xy, ego2local_rotation.T) + ego2local_translation
-        self.local_heading = human_heading + self.agent.current_heading
+        self.local_heading = human_heading + heading_val
 
         rear_2_center_translation = torch.stack([
             self.rear_axle_to_center * torch.cos(self.local_heading),

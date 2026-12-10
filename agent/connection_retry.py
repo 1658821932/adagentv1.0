@@ -1,15 +1,19 @@
-"""Bounded recovery for transport errors and upstream HTTP 5xx model responses."""
+"""Bounded recovery for transport errors, upstream HTTP 5xx, and transient dropped SSE streams."""
 
 
-RETRY_DELAYS_SECONDS = (1.0, 2.0, 4.0)
-UPSTREAM_RETRY_DELAYS_SECONDS = (5.0, 15.0, 30.0)
+RETRY_DELAYS_SECONDS = (2.0, 4.0, 8.0, 15.0)
+UPSTREAM_RETRY_DELAYS_SECONDS = (5.0, 15.0, 30.0, 45.0)
+
+
+def _is_dropped_stream(error: BaseException) -> bool:
+    return isinstance(error, RuntimeError) and "stream ended without a completion marker" in str(error).lower()
 
 
 def call_with_connection_retries(operation, *, metrics=None, sleep=None, notify=None):
     try:
-        from openai import APIConnectionError, InternalServerError
+        from openai import APIConnectionError, APITimeoutError, InternalServerError
         upstream_errors = (InternalServerError,)
-        retryable_errors = (APIConnectionError, *upstream_errors)
+        retryable_errors = (APIConnectionError, APITimeoutError, *upstream_errors)
     except ImportError:
         upstream_errors = retryable_errors = ()
     from mcp_servers.runtime import trace_context
@@ -21,11 +25,14 @@ def call_with_connection_retries(operation, *, metrics=None, sleep=None, notify=
         try:
             with trace_context(llm_attempt=attempt + 1):
                 return operation()
-        except retryable_errors as error:
-            chunks = metrics().get('chunks', 0) if metrics is not None else 0
-            if chunks or attempt == max_retries:
+        except BaseException as error:
+            dropped = _is_dropped_stream(error)
+            if not (dropped or isinstance(error, retryable_errors)):
                 raise
-            delays = (UPSTREAM_RETRY_DELAYS_SECONDS if isinstance(error, upstream_errors)
+            chunks = metrics().get('chunks', 0) if metrics is not None else 0
+            if (not dropped and chunks) or attempt == max_retries:
+                raise
+            delays = (UPSTREAM_RETRY_DELAYS_SECONDS if (isinstance(error, upstream_errors) or dropped)
                       else RETRY_DELAYS_SECONDS)
             delay = delays[attempt]
             if notify is not None:

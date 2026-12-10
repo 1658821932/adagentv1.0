@@ -140,7 +140,9 @@ def prepare(args):
         cfg.data.train.update(ann_file=str(ann), nav_filter_path=str(target_tokens),
             finetune_yaml=[str(target_tokens)], folder_name=[name],
             customized_filter=None, include_real_failures=False, normal_ratio=0)
-        cfg.model.planning_head.update(rl_finetuning=False, reward_shaping=True, lwf_da_weight=2.0, lwf_imi_weight=1.0,
+        lwf_da_w = float(os.environ.get("WE_LWF_DA_WEIGHT", "2.0"))
+        lwf_imi_w = float(os.environ.get("WE_LWF_IMI_WEIGHT", "1.0"))
+        cfg.model.planning_head.update(rl_finetuning=False, reward_shaping=True, lwf_da_weight=lwf_da_w, lwf_imi_weight=lwf_imi_w,
             vocab_path=str(runtime / "data/alg_engine/test_8192_kmeans.npy"))
         if args.get("kl_weight") is not None:
             rl_w = dict(cfg.model.planning_head.get("rl_loss_weight", {}))

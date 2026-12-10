@@ -78,7 +78,17 @@ class LLMClient:
 
     def _request_parameters(self, parameters):
         from mcp_servers.scene_editing.core.adversarial.llm_request_policy import apply_request_policy
-        return apply_request_policy(getattr(self, 'request_profile', {}), parameters)
+        out = apply_request_policy(getattr(self, 'request_profile', {}), parameters)
+        # MiniMax-M4 drops SSE streams (chunks=2, finish=[]) when extra_body.thinking.type=='disabled' is sent with images.
+        if 'minimax' in str(out.get('model', '')).lower():
+            eb = out.get('extra_body')
+            if isinstance(eb, dict) and isinstance(eb.get('thinking'), dict) and eb['thinking'].get('type') == 'disabled':
+                eb = {k: v for k, v in eb.items() if k != 'thinking'}
+                if eb:
+                    out['extra_body'] = eb
+                else:
+                    out.pop('extra_body', None)
+        return out
 
     def _notify_connection_retry(self, attempt, delay, error):
         callback = getattr(self, 'on_retry', None)
@@ -150,11 +160,15 @@ class LLMClient:
                 self.last_request_metrics["chunks"] += 1
                 self.last_request_metrics.setdefault("first_chunk_seconds",round(perf_counter()-started,4))
                 if getattr(chunk,"usage",None) is not None:
-                    self.last_usage = chunk.usage.model_dump()
-                for choice in chunk.choices:
+                    self.last_usage = chunk.usage.model_dump() if hasattr(chunk.usage, "model_dump") else chunk.usage
+                for choice in (chunk.choices or []):
                     if choice.index != 0:
                         raise ValueError("Only one completion choice is supported")
-                    delta = choice.delta
+                    if getattr(choice, "finish_reason", None):
+                        finish = choice.finish_reason
+                    delta = getattr(choice, "delta", None)
+                    if delta is None:
+                        continue
                     if getattr(delta, 'reasoning_content', None):
                         has_output = True
                         reasoning.append(delta.reasoning_content)

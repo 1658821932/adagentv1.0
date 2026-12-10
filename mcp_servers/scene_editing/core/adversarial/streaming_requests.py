@@ -259,11 +259,14 @@ class StreamingRequestArchive(RequestArchive):
                     returned_model = chunk.model
                     response_id = chunk.id
                     if chunk.usage is not None:
-                        usage = chunk.usage.model_dump()
-                    for choice in chunk.choices:
-                        delta = choice.delta
+                        usage = chunk.usage.model_dump() if hasattr(chunk.usage, 'model_dump') else chunk.usage
+                    for choice in (chunk.choices or []):
+                        delta = getattr(choice, 'delta', None)
+                        if delta is None:
+                            finish = getattr(choice, 'finish_reason', None) or finish
+                            continue
                         thought = getattr(delta, 'reasoning_content', None) or ''
-                        answer = delta.content or ''
+                        answer = getattr(delta, 'content', None) or ''
                         if thought:
                             output_received = True
                             timings.setdefault('first_reasoning_seconds', elapsed)

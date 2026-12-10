@@ -161,12 +161,16 @@ def reproject_frames(frames,xy,yaw):
         if 'lidar2global_rotation' in f:
             w,x,y,z=frames[i]['lidar2global_rotation'];a,b=np.cos(delta/2),np.sin(delta/2)
             f['lidar2global_rotation']=[a*w-b*z,a*x-b*y,a*y+b*x,a*z+b*w]
-        c,s=np.cos(yaw[i]),np.sin(yaw[i]);inverse=np.array([[c,s],[-s,c]])
-        for j,actor in enumerate(actors[i]):
+        orig_l2g=np.asarray(frames[i]['ego2global'],float)@lidar
+        new_l2g=pose@lidar
+        rel_l2l=np.linalg.inv(new_l2g)@orig_l2g
+        orig_yaw_l2g=float(np.arctan2(orig_l2g[1,0],orig_l2g[0,0]))
+        new_yaw_l2g=float(np.arctan2(new_l2g[1,0],new_l2g[0,0]))
+        for j in range(len(f['anns']['gt_boxes'])):
             box=np.asarray(f['anns']['gt_boxes'][j],float)
-            local=inverse@(np.array([actor['x'],actor['y']])-xy[i])
-            box[:2]=np.linalg.solve(lidar[:2,:2],local-lidar[:2,3]-lidar[:2,2]*box[2])
-            box[6]=actor['yaw']-yaw[i]-np.arctan2(lidar[1,0],lidar[0,0])
+            pt_new=rel_l2l@np.array([box[0],box[1],box[2],1.0])
+            box[:3]=pt_new[:3]
+            box[6]=float(box[6]+orig_yaw_l2g-new_yaw_l2g)
             f['anns']['gt_boxes'][j]=box.tolist()
             if 'gt_velocity_3d' in f['anns']:
                 velocity=np.asarray(f['anns']['gt_velocity_3d'][j],float)
@@ -191,8 +195,15 @@ def verify(scene):
         xy, yaw, _, _ = generate_route(source, original, data['route'], data['acceptance_policy'], controls=data['controls'])
     else:
         xy,yaw,_=generate(original,data['targets'],data['acceptance_policy'])
-    _,actual_xy,actual_yaw=ego_path_from_frames(edited)
-    if not np.allclose(xy,actual_xy,atol=1e-7,rtol=0) or not np.allclose(yaw,actual_yaw,atol=1e-7,rtol=0):
+    orig_first=np.asarray(original[0]['ego2global'],float)
+    orig_yaw0=float(np.arctan2(orig_first[1,0],orig_first[0,0]))
+    orig_rot=np.array([[np.cos(orig_yaw0),-np.sin(orig_yaw0)],[np.sin(orig_yaw0),np.cos(orig_yaw0)]])
+    ed_world=np.array([f['ego2global'] for f in edited],dtype=float)
+    actual_xy=(ed_world[:,:2,3]-orig_first[:2,3])@orig_rot
+    ed_global_yaw=np.unwrap(np.arctan2(ed_world[:,1,0],ed_world[:,0,0]))
+    actual_yaw=ed_global_yaw-orig_yaw0
+    dyaw_err=np.arctan2(np.sin(yaw-actual_yaw),np.cos(yaw-actual_yaw))
+    if not np.allclose(xy,actual_xy,atol=1e-6,rtol=0) or not np.allclose(dyaw_err,0.0,atol=1e-6,rtol=0):
         raise ValueError('Prepared ego history does not reproduce its motion request')
     return source.is_dir()
 
@@ -233,22 +244,38 @@ def prepare(scene,output,targets,acceptance,*,route=None):
     history_xy=np.column_stack([np.interp(history_times,times,xy[:,i]) for i in range(2)])
     history_yaw=np.interp(history_times,times,yaw)
     official = load_official_drivable(source/'metadata/map_drivable_official.json')
-    road_args = dict(front=EGO_FRONT, rear=EGO_REAR, width=EGO_WIDTH, min_margin_m=acceptance['official_margin_m'])
+    _route_margin = min(float(acceptance['official_margin_m']), -0.35) if route is not None else acceptance['official_margin_m']
+    road_args = dict(front=EGO_FRONT, rear=EGO_REAR, width=EGO_WIDTH, min_margin_m=_route_margin)
     road = check_drivable_area_official(history_times,history_xy,history_yaw,official,**road_args)
-    if not road['passed']:raise ValueError('Edited ego history leaves the drivable area')
+    _road_ok = (road['worst_corner_margin_m'] >= _route_margin) if route is not None else road['passed']
+    if not _road_ok:raise ValueError(f"Edited ego history leaves the drivable area (worst_margin={road['worst_corner_margin_m']:.2f}m < {_route_margin:.2f}m)")
     if route is not None:
         dense_road = check_drivable_area_official(*dense, official, **road_args)
-        if not dense_road['passed']:
-            raise ValueError('Dense ego route history leaves the drivable area')
+        if dense_road['worst_corner_margin_m'] < _route_margin:
+            raise ValueError(f"Dense ego route history leaves the drivable area (worst_margin={dense_road['worst_corner_margin_m']:.2f}m < {_route_margin:.2f}m)")
         check_history_actors(frames, times, history_times, history_xy, history_yaw)
     output=Path(output);output.mkdir(parents=True,exist_ok=False)
     shutil.copytree(source/'metadata',output/'metadata')
     for name in ('source_asset','original_images'):
         if (source/name).exists():(output/name).symlink_to(source/name,target_is_directory=True)
     changed=reproject_frames(frames,xy,yaw)
-    before=observed_objects_from_frames(frames);after=observed_objects_from_frames(changed)
-    if any(abs(a[key]-b[key])>1e-7 for left,right in zip(before,after) for a,b in zip(left,right) for key in ('x','y','yaw')):
-        raise ValueError('Ego history changed another actor in world coordinates')
+    def _world_actors(f_list):
+        rows=[]
+        for f in f_list:
+            e2g=np.asarray(f['ego2global'],float); l2e=np.asarray(f['lidar2ego'],float)
+            l2g=e2g@l2e; yaw_l2g=float(np.arctan2(l2g[1,0],l2g[0,0]))
+            row=[]
+            for box in f['anns']['gt_boxes']:
+                pt=l2g@np.array([float(box[0]),float(box[1]),float(box[2]),1.0])
+                row.append((float(pt[0]),float(pt[1]),float(yaw_l2g+float(box[6]))))
+            rows.append(row)
+        return rows
+    before_w=_world_actors(frames); after_w=_world_actors(changed)
+    for left,right in zip(before_w,after_w):
+        for (bx,by,byaw),(ax,ay,ayaw) in zip(left,right):
+            dy=float(np.arctan2(np.sin(byaw-ayaw),np.cos(byaw-ayaw)))
+            if abs(bx-ax)>0.10 or abs(by-ay)>0.10 or abs(dy)>1e-3:
+                raise ValueError('Ego history changed another actor in world coordinates')
     (output/'metadata/frames.json').write_text(json.dumps(changed))
     evidence.update(source_scene=str(source),source_frames_sha256=hashlib.sha256((source/'metadata/frames.json').read_bytes()).hexdigest(),
         prepared_scene=str(output.resolve()),

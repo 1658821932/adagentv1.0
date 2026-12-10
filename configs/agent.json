@@ -1,6 +1,6 @@
 {
   "agent": {
-    "max_steps": 20
+    "max_steps": 25
   },
   "orchestrator": {
     "decision_correction_attempts": 5
@@ -19,5 +19,6 @@
   },
   "logging": {
     "root_dir": "logs"
-  }
+  },
+  "max_steps": 22
 }

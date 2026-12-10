@@ -320,7 +320,7 @@ class ControlSearch:
                 continue
             hx, hy = float(pt[0]), float(pt[1])
             goal_xy = [float(self.editor.ego[len(self.editor.ego)//2, 0]), float(self.editor.ego[len(self.editor.ego)//2, 1])] if len(self.editor.ego) else None
-            snapped = lane_centerline_seed(self.editor.scene, self.editor.frames, hx, hy, ref_yaw, ref_speed, self.editor.times, max_snap_m=10.0, goal_xy=goal_xy)
+            snapped = lane_centerline_seed(self.editor.scene, self.editor.frames, hx, hy, ref_yaw, ref_speed, self.editor.times, max_snap_m=10.0, goal_xy=goal_xy, vehicle_length_m=float(self.editor.target['size_m'][0]))
             if snapped is not None:
                 sx, sy = float(snapped[2][0]), float(snapped[2][1])
                 syaw = float(snapped[3])
@@ -471,6 +471,31 @@ class ControlSearch:
         for i, row in enumerate(self.waypoints):
             yaw[i] = row.get('yaw_rad', yaw[i])
         rear = points - .3*self.editor.target['size_m'][0]*np.column_stack([np.cos(yaw), np.sin(yaw)])
+        if len(times) and float(times[-1]) < float(self.times[-1]) - 0.5:
+            try:
+                from connector_route import downstream_lane_chains
+                rem_s = float(self.times[-1]) - float(times[-1])
+                ext_chains = downstream_lane_chains(
+                    self.editor.scene, self.editor.frames,
+                    float(points[-1, 0]), float(points[-1, 1]), float(yaw[-1]),
+                    needed_m=max(30.0, rem_s * max(4.0, float(speeds[-1])) + 15.0),
+                    max_snap_m=10.0, max_angle_rad=1.25, max_chains=1,
+                )
+                if ext_chains:
+                    chain = ext_chains[0]
+                    fwd_end = np.array([float(np.cos(yaw[-1])), float(np.sin(yaw[-1]))])
+                    tail_pts = []
+                    prev_pt = rear[-1]
+                    for pt in chain:
+                        if float(np.dot(pt - points[-1], fwd_end)) <= 1.5:
+                            continue
+                        if float(np.linalg.norm(pt - prev_pt)) >= 1.0:
+                            tail_pts.append(pt)
+                            prev_pt = pt
+                    if tail_pts:
+                        rear = np.vstack([rear, np.asarray(tail_pts, dtype=float)])
+            except Exception:
+                pass
         return self.route_start(guess.clip(self.lower, self.upper), rear_route=rear)
 
     def residual(self, arrays, state):
@@ -512,6 +537,15 @@ class ControlSearch:
             self.last_metrics=metrics
             forbidden=self.times < getattr(self.editor,'danger_start_s',0.)-.001
             residuals.extend(5*np.maximum(-gap[forbidden],0.))
+            danger_start_s = float(getattr(self.editor, 'danger_start_s', 0.) or 0.)
+            if not self.editor.constraints.get('stationary_target', False) and danger_start_s >= 2.5:
+                buffer_end_s = min(2.5, danger_start_s - 0.25)
+                if buffer_end_s >= 1.5 - 1e-6:
+                    takeover_mask = (self.times >= 1.5 - 0.001) & (self.times <= buffer_end_s + 0.001)
+                    if takeover_mask.any():
+                        min_buf_m = float(self.editor.constraints.get('takeover_buffer_min_gap_m', 3.0))
+                        residuals.extend(4.0 * np.maximum(min_buf_m - gap[takeover_mask], 0.0))
+                        self.last_metrics['takeover_buffer_min_gap_m'] = float(gap[takeover_mask].min())
         else:
             window = objective['interaction_window_s']
             mask = (self.times >= window[0]) & (self.times <= window[1])
@@ -554,6 +588,20 @@ class ControlSearch:
         guidance,metrics=motion_guidance(self.editor,self.times,xy,yaw,initial_seed=(self.active_seed_xy,self.active_seed_yaw))
         residuals.extend(guidance)
         self.last_metrics=dict(getattr(self,'last_metrics',{}),**metrics)
+        ref_other = (self.editor.constraints.get('reference_kinematics') or {}).get('other') or {}
+        if (not self.editor.constraints.get('stationary_target', False) and ref_other
+                and not ref_other.get('is_stationary') and ref_other.get('yaw_change_deg') is not None
+                and abs(float(ref_other['yaw_change_deg'])) >= 25.0):
+            ref_yaw_deg = float(ref_other['yaw_change_deg'])
+            req_sign = 1.0 if ref_yaw_deg > 0.0 else -1.0
+            eval_end_s = min(float(self.times[-1]), float(self.release_target_time) + 1.0)
+            turn_mask = self.times <= eval_end_s + 0.001
+            if int(np.count_nonzero(turn_mask)) < 2:
+                turn_mask = np.ones(len(self.times), dtype=bool)
+            unwrapped_deg = np.degrees(np.unwrap(yaw[turn_mask]))
+            peak_in_req_dir = float(np.max((unwrapped_deg - unwrapped_deg[0]) * req_sign))
+            residuals.append(0.25 * max(0.0, 12.0 - peak_in_req_dir))
+            self.last_metrics['turn_intent_peak_deg'] = round(peak_in_req_dir * req_sign, 2)
         contact_time = self.last_metrics.get('first_reference_contact_time_s')
         if self.last_metrics.get('window_reference_contact') and contact_time is not None:
             if window[0] - .001 <= contact_time <= window[1] + .001:

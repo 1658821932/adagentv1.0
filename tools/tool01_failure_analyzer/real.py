@@ -105,6 +105,10 @@ def analyze(input_data: dict[str, Any], run_dir) -> dict[str, Any]:
         return _failure("bev_export_error", run_dir, stage, str(error))
 
     target_v = bev["selected_vehicle"]
+    if target_v is not None and facts["outcome"] == "road_departure":
+        _vd = target_v.get("violation_distance_m")
+        if _vd is None or float(_vd) > 3.5:
+            target_v = None
     other_kin = None
     if target_v is not None:
         vk = target_v["kinematics"]
@@ -156,6 +160,7 @@ def analyze(input_data: dict[str, Any], run_dir) -> dict[str, Any]:
                 "nearby_tracks": [v["track"] for v in bev["nearby_vehicles"]],
             },
             "kinematics": {
+                "sign_convention": "+lat / +yaw = ego LEFT; -lat / -yaw = ego RIGHT (BEV is Ego-Up: screen LEFT = ego LEFT, screen RIGHT = ego RIGHT)",
                 "ego": facts["ego_kinematics"],
                 "other": other_kin,
                 "trajectory_ref": str(traj_target),

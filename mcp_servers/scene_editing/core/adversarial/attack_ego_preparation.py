@@ -93,7 +93,7 @@ def prepare_acceleration(scene,output,acceptance,*,enabled=True,target_speed_mps
         except ValueError as error:
             report['attempts'].append(dict(target_speed_mps=desired,status='rejected',reason=str(error)))
             if target_speed_mps is not None:
-                return finish('unavailable',source,'Explicit ego speed target is infeasible; inspect the preparation report.')
+                return finish('unavailable',source,f'Explicit ego speed target ({desired:.2f} m/s) is infeasible: {error}')
             desired=(initial+desired)/2
             continue
         report['attempts'].append(dict(target_speed_mps=desired,status='prepared'))

@@ -1,4 +1,4 @@
-"""Tool 02 contracts: Main-Agent-authored minimal failure script & 3 retrieval candidates (0 sub-LLM)."""
+"""Tool 02 contracts: Main-Agent-distilled failure info, minimal script, and 3 Tool 03 retrieval inputs (0 sub-LLM)."""
 from __future__ import annotations
 
 from typing import Any, Literal, Optional
@@ -7,7 +7,6 @@ from pydantic import Field, field_validator, model_validator
 from common.artifacts import load_tool_result
 from tools.llm_runtime import NonEmptyStr, ToolModel
 
-MapContext = Literal["straight_road", "curve", "t_junction", "cross_intersection", "merge", "roundabout"]
 Outcome = Literal["collision", "road_departure"]
 FailureDriver = Literal["collision_with_vehicle", "collision_non_vehicle", "departure_by_other", "departure_ego_only"]
 VehicleClass = Literal["car", "bus", "truck"]
@@ -22,89 +21,67 @@ def normalized(text: str) -> str:
 class FailureContext(ToolModel):
     outcome: Outcome
     failure_driver: FailureDriver
-    map_context: MapContext
+    failure_process: NonEmptyStr = Field(
+        description="Concise 1-2 sentence summary of how the source failure unfolded."
+    )
 
 
-class AssetRequirementInput(ToolModel):
-    vehicle_class: VehicleClass = Field(description="Required added-vehicle class: car / bus / truck.")
-
-
-class AssetRequirement(ToolModel):
-    vehicle_class: VehicleClass
-    size_m: list[float] = Field(default_factory=lambda: [4.432, 2.033, 1.637], min_length=3, max_length=3)
-
-
-class CandidateResponse(ToolModel):
+class CandidateInput(ToolModel):
     candidate_id: NonEmptyStr = Field(description="Stable short id: cand_1, cand_2, cand_3.")
-    base_video_requirement: NonEmptyStr = Field(description="What the base video must contain once edits are subtracted, in one sentence.")
     retrieval_query: NonEmptyStr = Field(
-        min_length=6, max_length=48,
-        description="Compact local-index query (6-48 chars): weather/time when material, road form, ego direction, required clear space. Omit editing/conflict/other-vehicle-action terms.",
+        min_length=6,
+        max_length=48,
+        description="Compact Tool 03 query (6-48 chars): weather/time when material, minimal road form, ego direction, required clear space. Omit editing/conflict/other-vehicle-action terms.",
     )
-    asset_requirement: Optional[AssetRequirementInput] = Field(
+    interaction_intent: Optional[NonEmptyStr] = Field(
         default=None,
-        description="Required added-vehicle asset class when adding a vehicle; null when editing an existing vehicle or single-vehicle scene.",
+        description="One-sentence high-level interaction intent for vehicle-driven failures, or null for single-vehicle failures.",
     )
-    attack_edit_strategy: Optional[NonEmptyStr] = Field(
+    vehicle_class: Optional[VehicleClass] = Field(
         default=None,
-        description="How the unique target vehicle is added/edited, or null for single-vehicle failures.",
-    )
-    ego_input_edit_strategy: Optional[NonEmptyStr] = Field(
-        default=None,
-        description="How ego approach speed/timing is adjusted, or null when recorded input suffices.",
+        description="Optional target vehicle class (car / bus / truck) when relevant; null for single-vehicle failures.",
     )
 
-    @field_validator("retrieval_query")
-    @classmethod
-    def retrieval_query_is_not_an_edit_description(cls, value: str) -> str:
-        banned = (
-            "速度", "时机", "同步", "同时", "交汇", "冲突", "碰撞", "危险",
-            "编辑", "调整", "可改", "轨迹", "左偏", "右偏", "偏移",
-            "保持车道", "他车", "其他车辆", "一辆车",
-        )
-        found = [term for term in banned if term in value]
-        if found:
-            raise ValueError("retrieval_query must omit downstream editing terms: " + ", ".join(found))
-        return value
 
-    @model_validator(mode="after")
-    def asset_requires_attack(self):
-        if self.asset_requirement is not None and self.attack_edit_strategy is None:
-            raise ValueError("asset_requirement cannot be set when attack_edit_strategy is null")
-        return self
-
-
-class Candidate(CandidateResponse):
-    asset_requirement: Optional[AssetRequirement] = None
+class Candidate(ToolModel):
+    candidate_id: NonEmptyStr
+    retrieval_query: NonEmptyStr
+    interaction_intent: Optional[NonEmptyStr] = None
+    vehicle_class: Optional[VehicleClass] = None
+    vehicle_size_m: Optional[list[float]] = Field(default=None, min_length=3, max_length=3)
 
 
 class Input(ToolModel):
-    failure_analysis: dict[str, Any] | NonEmptyStr = Field(
-        description="Successful failure_analyzer result, envelope or absolute result_ref."
+    failure_analysis: str | dict[str, Any] = Field(
+        description="Successful failure_analyzer (Tool 01) result_ref path or result object."
+    )
+    failure_process: NonEmptyStr = Field(
+        description="Main Agent's 1-2 sentence summary of how the source failure occurred (from Tool 01 BEV + 8-cam + kinematics)."
     )
     failure_driver: FailureDriver = Field(
-        description="Visual verdict from Tool 01 BEV + camera grid: collision_with_vehicle / collision_non_vehicle / departure_by_other / departure_ego_only."
+        description="Dominant cause: collision_with_vehicle / collision_non_vehicle / departure_by_other / departure_ego_only."
     )
-    map_context: MapContext = Field(
-        description="Visual road topology from Tool 01 BEV: straight_road / curve / t_junction / cross_intersection / merge / roundabout."
+    minimal_script: NonEmptyStr = Field(
+        description="Minimal transferable failure script: essential road geometry and core interaction stripped of source-specific details."
     )
-    target_scene: NonEmptyStr = Field(
-        description="One sentence minimal failure script (environment, minimal road layout, ego and unique target vehicle behavior)."
-    )
-    candidates: list[CandidateResponse] = Field(
-        min_length=3, max_length=3,
-        description="Exactly three distinct retrieval/editing variants, prioritizing add_vehicle first when a target vehicle is involved.",
+    candidates: list[CandidateInput] = Field(
+        min_length=3,
+        max_length=3,
+        description="Three distinct retrieval candidates serving Tool 03 (video_retriever).",
     )
 
     @field_validator("failure_analysis", mode="before")
     @classmethod
-    def normalize_analysis(cls, value):
-        if isinstance(value, str):
-            value = load_tool_result(value, "failure_analyzer")
-        elif isinstance(value, dict) and ("tool" in value or ("status" in value and "result" in value)):
-            if value.get("tool") not in (None, "failure_analyzer") or value.get("status") != "success":
-                raise ValueError("failure_analysis envelope must be a successful failure_analyzer result")
-            value = value.get("result")
+    def check_failure_analysis(cls, raw: Any) -> dict[str, Any]:
+        if isinstance(raw, dict):
+            if isinstance(raw.get("result_ref"), str) and "violation_step" not in raw:
+                value = load_tool_result(raw["result_ref"], expected_tool="failure_analyzer")
+            elif isinstance(raw.get("result"), dict):
+                value = raw["result"]
+            else:
+                value = raw
+        else:
+            value = load_tool_result(raw, expected_tool="failure_analyzer")
         if not isinstance(value, dict):
             raise ValueError("failure_analysis must be a successful failure_analyzer result")
         violation_step = value.get("violation_step")
@@ -142,27 +119,24 @@ class Input(ToolModel):
         has_target = self.failure_driver in ("collision_with_vehicle", "departure_by_other")
         if not has_target:
             for c in self.candidates:
-                if c.attack_edit_strategy is not None or c.asset_requirement is not None:
-                    raise ValueError("single-vehicle/non-vehicle failure must have null attack_edit_strategy and null asset_requirement")
+                if c.interaction_intent is not None or c.vehicle_class is not None:
+                    raise ValueError("single-vehicle/non-vehicle failure must have null interaction_intent and null vehicle_class")
         else:
-            if self.candidates[0].asset_requirement is None:
-                raise ValueError("cand_1 must prioritize adding a vehicle (asset_requirement cannot be null)")
             for c in self.candidates:
-                if c.attack_edit_strategy is None:
-                    raise ValueError("vehicle-driven failure requires non-empty attack_edit_strategy on every candidate")
+                if c.interaction_intent is None:
+                    raise ValueError("vehicle-driven failure requires non-empty interaction_intent on every candidate")
         combos = {
-            (normalized(c.base_video_requirement), normalized(c.attack_edit_strategy or "null"),
-             normalized(c.ego_input_edit_strategy or "null"), "add" if c.asset_requirement else "no_add")
+            (normalized(c.retrieval_query), normalized(c.interaction_intent or "null"), c.vehicle_class or "null")
             for c in self.candidates
         }
         if len(combos) != 3:
-            raise ValueError("Provide three distinct base-video, asset-mode, and editing-strategy alternatives")
+            raise ValueError("Provide three distinct candidates (retrieval_query / interaction_intent / vehicle_class)")
         return self
 
 
 class Output(ToolModel):
-    target_scene: NonEmptyStr
     failure_context: FailureContext
+    minimal_script: NonEmptyStr
     kinematics: dict[str, Any]
     source_bev_image: str | None = Field(default=None)
     candidates: list[Candidate] = Field(min_length=3, max_length=3)

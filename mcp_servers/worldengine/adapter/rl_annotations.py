@@ -4,6 +4,7 @@ import argparse
 import csv
 import hashlib
 import json
+import os
 import pickle
 import sys
 import numpy as np
@@ -33,7 +34,16 @@ def file(path):
     if not p.is_file():raise FileNotFoundError(str(p))
     return p
 
-def package(rollout_dir, vocab_path, output_dir, *, config_path=None, checkpoint_path=None):
+def package(rollout_dir, vocab_path, output_dir, *, config_path=None, checkpoint_path=None, max_pdm_score=None):
+    if max_pdm_score is None:
+        try:
+            resolved_max_pdm = float(os.getenv("ADAGENT_PDM_FAILURE_THRESHOLD", "0.5"))
+        except ValueError:
+            resolved_max_pdm = 0.5
+    else:
+        resolved_max_pdm = float(max_pdm_score)
+    if not np.isfinite(resolved_max_pdm) or not (0.0 < resolved_max_pdm <= 1.0):
+        raise ValueError(f"max_pdm_score must be finite and within (0, 1], got {resolved_max_pdm}")
     rollout=Path(rollout_dir).expanduser().resolve()
     if checkpoint_path:checkpoint_path=file(checkpoint_path)
     vocab_path=file(vocab_path)
@@ -77,7 +87,7 @@ def package(rollout_dir, vocab_path, output_dir, *, config_path=None, checkpoint
     scored_anchors={name.split("-",2)[-1] for name in score_map}
     if not anchors<=scored_anchors:
         raise ValueError("Rollout scenes are missing matching official PDM scores")
-    eligible=failed_scene_anchors(score_map,anchors,max_score=0.5)
+    eligible=failed_scene_anchors(score_map,anchors,max_score=resolved_max_pdm)
     index=[]
     reward_count=0
     solvability={}
@@ -136,29 +146,31 @@ def package(rollout_dir, vocab_path, output_dir, *, config_path=None, checkpoint
             sample=dict(token=row["token"],scene=name,frame_idx=step,timestamp_us=int(row["timestamp"]),
                         cameras=images,actor_count=len(tracks),invalid=bool(row.get("invalid",False)))
             if step>=3 and not row.get("invalid",False):
-                key=(anchor,step)
-                if key not in plans:raise ValueError("Missing actual selected plan for reward frame")
-                reward_path=file(rollout/"pdms_pkl"/(name+"_step_"+str(step)+"_scores.pkl"))
-                with reward_path.open("rb") as f:rewards=pickle.load(f)
-                for field in REWARDS:
-                    values=np.asarray(rewards[field])
-                    if values.shape!=(8192,) or not np.isfinite(values).all():
-                        raise ValueError("Invalid candidate reward vector: "+field)
-                sc_vec=np.asarray(rewards["score"],dtype=float)
-                nc_vec=np.asarray(rewards["no_at_fault_collisions"],dtype=float)
-                dac_vec=np.asarray(rewards["drivable_area_compliance"],dtype=float)
-                f_max=float(sc_vec.max())
-                f_safe=int(((nc_vec>=0.99)&(dac_vec>=0.99)).sum())
-                sv=solvability[anchor]
-                sv["evaluated_frames"]+=1
-                sv["max_score"]=max(sv["max_score"],round(f_max,4))
-                sv["max_safe_vocab_count"]=max(sv["max_safe_vocab_count"],f_safe)
-                if f_max>=0.3 and f_safe>=5:
-                    sv["solvable_frames"]+=1
-                sample.update(reward_file=str(reward_path),reward_sha256=digest(reward_path),
-                              actual_plan_idx=plans[key],plan_csv_step=step+1,
-                              vocab_max_score=round(f_max,4),vocab_safe_count=f_safe)
-                reward_count+=1
+                reward_candidate=rollout/"pdms_pkl"/(name+"_step_"+str(step)+"_scores.pkl")
+                if anchor in eligible or reward_candidate.is_file():
+                    key=(anchor,step)
+                    if key not in plans:raise ValueError("Missing actual selected plan for reward frame")
+                    reward_path=file(reward_candidate)
+                    with reward_path.open("rb") as f:rewards=pickle.load(f)
+                    for field in REWARDS:
+                        values=np.asarray(rewards[field])
+                        if values.shape!=(8192,) or not np.isfinite(values).all():
+                            raise ValueError("Invalid candidate reward vector: "+field)
+                    sc_vec=np.asarray(rewards["score"],dtype=float)
+                    nc_vec=np.asarray(rewards["no_at_fault_collisions"],dtype=float)
+                    dac_vec=np.asarray(rewards["drivable_area_compliance"],dtype=float)
+                    f_max=float(sc_vec.max())
+                    f_safe=int(((nc_vec>=0.99)&(dac_vec>=0.99)).sum())
+                    sv=solvability[anchor]
+                    sv["evaluated_frames"]+=1
+                    sv["max_score"]=max(sv["max_score"],round(f_max,4))
+                    sv["max_safe_vocab_count"]=max(sv["max_safe_vocab_count"],f_safe)
+                    if f_max>=0.3 and f_safe>=5:
+                        sv["solvable_frames"]+=1
+                    sample.update(reward_file=str(reward_path),reward_sha256=digest(reward_path),
+                                  actual_plan_idx=plans[key],plan_csv_step=step+1,
+                                  vocab_max_score=round(f_max,4),vocab_safe_count=f_safe)
+                    reward_count+=1
             index.append(sample)
     unsolvable_anchors=set()
     for anc, sv in solvability.items():
@@ -186,7 +198,8 @@ def package(rollout_dir, vocab_path, output_dir, *, config_path=None, checkpoint
         pdm_scores_file=str(scores_file.resolve()),pdm_scores_sha256=digest(scores_file),
         frame_count=len(infos),scene_count=len(by_scene),reward_frame_count=reward_count,
         eligible_scene_count=len(eligible),eligible_scene_anchors=sorted(eligible),
-        selection_rule="official closed-loop PDM total score < 0.5 and 8192-vocab solvable",
+        max_pdm_score=resolved_max_pdm,
+        selection_rule=f"official closed-loop PDM total score < {resolved_max_pdm:g} and 8192-vocab solvable",
         label_source="actual WE simulation annotations and candidate rewards",
         frame_to_plan_alignment="plan_idx.csv step - 1 == metadata frame_idx",
         config_path=str(file(config_path)) if config_path else None,
@@ -202,7 +215,7 @@ def package(rollout_dir, vocab_path, output_dir, *, config_path=None, checkpoint
         reason=None if eligible else (
             "PDM-zero scene rejected: 8192-trajectory vocabulary has no solvable high-reward avoidance path (dead-end attack)."
             if unsolvable_anchors else
-            "No official low-score (PDM < 0.5) scene; annotations were exported, training selection is empty."
+            f"No official low-score (PDM < {resolved_max_pdm:g}) scene; annotations were exported, training selection is empty."
         )))
 
 def verify_manifest(data):

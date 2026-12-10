@@ -279,6 +279,55 @@ class AttackEditor:
             suggestions.append('Keep the task contract fixed. Compare requested limits and actual ranges, then adjust acceleration/steering around the failing interval; use the best parent rather than restart the seed.')
         if 'sustained_aligned_relation' in failures:
             suggestions.append('Align while moving, before stopping; extending travel requires rechecking front obstacles.')
+        node = self.nodes[candidate_id]
+        gf = result.get('geometry_feedback') or {}
+        if 'no_precontact_stall' in failures:
+            stall_s = gf.get('precontact_stall_s')
+            stall_lim = gf.get('precontact_stall_limit_s', 0.6)
+            reports.append(dict(check='no_precontact_stall', precontact_stall_s=stall_s, limit_s=stall_lim,
+                first_contact_time_s=result.get('first_contact_time_s')))
+            suggestions.append(
+                f'no_precontact_stall failed ({stall_s}s >= {stall_lim}s with speed < 0.5 m/s before contact). '
+                'Keep target speed >= 0.6-1.0 m/s during approach (or start slightly further upstream / later deceleration) instead of stalling before contact.'
+            )
+        if 'turn_intent_motion' in failures:
+            ti = gf.get('turn_intent_evidence') or {}
+            reports.append(dict(check='turn_intent_motion', **ti))
+            suggestions.append(
+                f'turn_intent_motion failed (yaw_span={ti.get("candidate_yaw_span_deg")} deg vs required {ti.get("min_required_yaw_span_deg")} deg, '
+                f'ref={ti.get("ref_yaw_change_deg")} deg). Add a clearer curved approach or lateral turn-in across the lane before contact.'
+            )
+        if 'reference_contact' in failures:
+            closest_t = float(result.get('closest_time_s') or 0.0)
+            min_gap = result.get('min_ego_clearance_m')
+            idx_c = int(np.argmin(np.abs(self.dense_times - closest_t)))
+            ego_c = sample_xy(self.times, self.ego, self.dense_times)[idx_c]
+            eyaw_c = float(np.interp(self.dense_times, self.times, np.unwrap(self.ego_yaw))[idx_c])
+            rel = node['dense_xy'][idx_c] - ego_c
+            fwd_m = float(rel[0] * np.cos(eyaw_c) + rel[1] * np.sin(eyaw_c))
+            left_m = float(-rel[0] * np.sin(eyaw_c) + rel[1] * np.cos(eyaw_c))
+            reports.append(dict(check='reference_contact', min_ego_clearance_m=round(float(min_gap), 3) if min_gap is not None else None,
+                closest_time_s=round(closest_t, 2), target_forward_of_ego_m=round(fwd_m, 2),
+                target_left_of_ego_m=round(left_m, 2),
+                event_window_s=(result.get('reference_contact_evidence') or {}).get('window_s')))
+            side = 'left' if left_m > 0 else 'right'
+            shift_dir = 'right (negative lateral)' if left_m > 0 else 'left (positive lateral)'
+            suggestions.append(
+                f'reference_contact missed by {float(min_gap or 0.0):.2f}m at t={closest_t:.2f}s '
+                f'(target is {fwd_m:+.2f}m longitudinal, {abs(left_m):.2f}m {side} of ego centerline). '
+                f'Place the requested contact waypoint directly on the ego reference trajectory (shift {shift_dir} by ~{max(0.5, float(min_gap or 0.0) + 0.3):.1f}m) or adjust speed to match ego timing inside event_window_s.'
+            )
+        if 'road_surface' in failures and result.get('road_surface_failures'):
+            rsf0 = result['road_surface_failures'][0]
+            reports.append(dict(check='road_surface', count=len(result['road_surface_failures']),
+                first_time_s=round(float(rsf0['time_s']), 2), error=rsf0.get('error'),
+                nearby_offsets_xy_m=rsf0.get('nearby_surface_only_offsets_scene_xy_m')))
+        if 'official_road' in failures:
+            re_ = (gf.get('road_evidence') or {})
+            v_times = [round(float(v.get('time_s', 0.0)), 2) for v in (re_.get('violations') or [])[:4]]
+            reports.append(dict(check='official_road', worst_corner_margin_m=re_.get('worst_corner_margin_m'),
+                violation_count=re_.get('violation_count'), evaluated_horizon_s=re_.get('evaluated_horizon_s'),
+                sample_times_s=v_times))
         if any(name in failures for name in ('observed_others', 'official_road', 'road_surface')):
             suggestions.append('Change the approach or timing; increasing displacement may worsen obstacle or road failures.')
         if 'local_preservation' in failures:

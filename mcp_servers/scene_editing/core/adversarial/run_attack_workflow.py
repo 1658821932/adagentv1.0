@@ -503,12 +503,14 @@ def select_object(scene, folder, instruction, assets, constraints, archive,
             for tool in object_tools:
                 if tool['function']['name'] == 'select_vehicle':
                     tool['function']['parameters']['properties']['track_id']['enum'] = [row['track_id'] for row in available]
-        object_tools.append(placement_preview_tool())
-        if map_connectors:
-            object_tools.append(CONNECTOR_PREVIEW_TOOL)
+        if turn <= 4:
+            object_tools.append(placement_preview_tool())
+            if map_connectors:
+                object_tools.append(CONNECTOR_PREVIEW_TOOL)
         if turn == 1:
             atomic_json(folder/'tools.json', object_tools)
         decision_context['existing_vehicles'] = available
+        decision_context['selection_turn'] = dict(current=turn, max_turns=6, turns_remaining=max(0, 7 - turn))
         decision_context['rejected_initial_placements'] = list(rejections.values())
         preview_guidance=('Use conflict_evidence and the time-labelled map to locate interactions inside the event window. '
             'When spatial_hint.attack_start_xy_m is provided (green star start_hint on the map), prioritize placing add_vehicle naturally centered inside its own lane (e.g. oncoming or adjacent lane, aligned with lane direction, never straddling the ego lane or angled artificially) near start_hint inside road_height_bounds_m rather than spending turns probing distant connector IDs. '
@@ -517,6 +519,10 @@ def select_object(scene, folder, instruction, assets, constraints, archive,
             'Preserve an expert defense opportunity; moving an obstacle arbitrarily close is not the objective. '
             'After a failed policy test, use measured fixed-coordinate scene_feedback, not body-relative left offset as a placement command. '
             'Choose from the unranked measurements; previews are optional, budgeted, and never waive full checks.')
+        if turn >= 5:
+            preview_guidance += (
+                f' FINAL SELECTION TURN ({turn}/6): preview tools are disabled; you MUST commit now via add_vehicle, select_vehicle, or finish_without_selection.'
+            )
         prompt=OBJECT_PROMPT + '\n'+preview_guidance+'\n' + json.dumps(
             compact_model_context(dict(context=decision_context, last_tool_result=feedback_view(feedback))), ensure_ascii=False, separators=(',', ':'))
         if constraints.get('pdm_defense_feedback'):
@@ -535,7 +541,7 @@ def select_object(scene, folder, instruction, assets, constraints, archive,
         ref_bev = constraints.get('reference_bev_image')
         extra_images = []
         if ref_bev and Path(ref_bev).is_file():
-            extra_images.append({'type':'text','text':'Reference failure BEV (imitate this interaction geometry on the current scene conflict map below):'})
+            extra_images.append({'type':'text','text':'Reference failure BEV (yellow=EGO 0-1.5s, orange=EGO 1.5s+ hollow arrow, red box=EGO violation frame, purple=failure cause (colliding vehicle or crossed road curb), dark-slate=other vehicles first-frame box + front-bumper trajectory, cyan=lane centerlines; imitate this interaction geometry on the current scene conflict map below):'})
             extra_images.append(image_part(ref_bev))
         messages=[{'role':'user','content':[*content,*extra_images,image_part(conflict_map)]}]
         _, attempt = archive.complete(f'object_{turn:02d}', messages, total_seconds=timeout_seconds,
@@ -802,8 +808,11 @@ def edit_object(editor, selection, archive, timeout_seconds, max_tokens, max_tur
     protocol_recovery = None
     editing_timeout_recovery_used = False
     previous_failure = None
+    action_turns_used = 0
+    free_inspects_used = 0
+    consecutive_no_feasible = 0
     try:
-        for turn in range(1, max_turns + 3):
+        for turn in range(1, max_turns + 5):
             remaining = deadline - perf_counter()
             qualified=[key for key,node in editor.nodes.items() if candidate_eligibility(node['result'])['pdm_probe_eligible']]
             session_budget=archive.context() if isinstance(archive,BudgetedArchive) else None
@@ -813,9 +822,9 @@ def edit_object(editor, selection, archive, timeout_seconds, max_tokens, max_tur
                 termination=dict(reason='Cumulative attack search/API budget exhausted without a qualified candidate; finalization reserve cannot fund a new search.',
                     scope='main_agent_execution_scope',global_infeasibility_proven=False)
                 break
-            closing = bool(qualified) and (remaining < 60 or turn > max_turns or finalization_grace_used
+            closing = bool(qualified) and (remaining < 60 or action_turns_used >= max_turns or finalization_grace_used
                 or session_budget is not None and (session_budget['requests_remaining']<=2 or session_budget['api_seconds_remaining']<=90))
-            if turn > max_turns and not closing:
+            if action_turns_used >= max_turns and not closing:
                 break
             if remaining <= 0 and qualified and not finalization_grace_used:
                 deadline=perf_counter()+90
@@ -832,7 +841,7 @@ def edit_object(editor, selection, archive, timeout_seconds, max_tokens, max_tur
                 if record.get('purpose') not in ('pdm_probe','vadv2_probe','scene_layout')}
             context = dict(instruction=selection['instruction'], **editor.context(),
                            plan_choice=selection.get('plan_choice'),
-                           last_tool_result=feedback, turns_remaining=max(0,max_turns - turn + 1),
+                           last_tool_result=feedback, turns_remaining=max(0, max_turns - action_turns_used),
                            finalization_only=closing,stage_seconds_remaining=round(remaining,1))
             if closing:
                 ready = submission_ready_candidates(editor, qualified, delivered)
@@ -1030,6 +1039,18 @@ def edit_object(editor, selection, archive, timeout_seconds, max_tokens, max_tur
             except (ValueError, KeyError, TypeError) as error:
                 feedback = invalid_action_result(name, args if 'args' in locals() else {}, error)
             archive_exchange(folder, turn, call or _undecoded_call(turn), feedback, started=tool_started)
+            if name in ('inspect_trajectory', 'evaluate_candidate') and free_inspects_used < 2:
+                free_inspects_used += 1
+            else:
+                action_turns_used += 1
+            has_qualified_now = any(
+                candidate_eligibility(node['result'])['pdm_probe_eligible']
+                for node in editor.nodes.values()
+            )
+            if name == 'construct_attack_candidates' and isinstance(feedback, dict) and feedback.get('status') == 'no_feasible_goal' and not has_qualified_now:
+                consecutive_no_feasible += 1
+            elif name not in ('inspect_trajectory', 'evaluate_candidate'):
+                consecutive_no_feasible = 0
             previous_failure = repetition(previous_failure, name, feedback)
             feedback['archive_ref'] = str(folder/'tool_calls'/f'turn_{turn:02d}')
             feedback = compact_action_feedback(feedback)
@@ -1041,6 +1062,16 @@ def edit_object(editor, selection, archive, timeout_seconds, max_tokens, max_tur
                     termination = dict(reason='Repeated failure without measurable improvement; stopping early.',
                         failure=signature,repetitions=count,scope='current_tools_and_budget',global_infeasibility_proven=False)
                     break
+            if consecutive_no_feasible >= 3:
+                stop = 'repeated_failure'
+                termination = dict(
+                    reason=f'Constructed {consecutive_no_feasible} consecutive no_feasible_goal pools without any qualified candidate; stopping early.',
+                    failure=('no_feasible_goal', consecutive_no_feasible),
+                    repetitions=consecutive_no_feasible,
+                    scope='current_tools_and_budget',
+                    global_infeasibility_proven=False,
+                )
+                break
             if editor.submitted or stop in ('finished_without_submission', 'object_reselection_requested'):
                 break
             if editor.policy_probe is not None:

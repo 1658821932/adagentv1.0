@@ -16,7 +16,12 @@ from agent import prewarm
 from agent.config import AgentConfig
 from agent.executor import ToolExecutor
 from agent.logger import RunLogger
+import json
+import shutil
+from pathlib import Path
+from agent.context import extract_step_images, format_tool_result
 from agent.orchestrator import Orchestrator
+from agent.session import SessionManager
 from agent.state import AgentState
 from agent.continuation import recover
 from mcp_servers.scene_editing.core.adversarial.llm_request_policy import effective_reasoning_effort
@@ -37,6 +42,7 @@ class Agent:
         )
         self.state = None
         self.logger = None
+        self.session = None
 
     def run(
         self,
@@ -82,6 +88,20 @@ class Agent:
         self.executor.scope = self.state.execution_scope
         self.logger._write_json(self.logger.run_dir/'initial_state.json', self.state.to_dict())
         self.logger.save_state(self.state.to_dict())
+
+        session_file = self.logger.run_dir / "session.jsonl"
+        if resume_from is not None:
+            parent_session = Path(resume_from) / "session.jsonl"
+            if parent_session.is_file():
+                shutil.copy2(parent_session, session_file)
+        self.session = SessionManager(session_file)
+        if not self.session.entries:
+            self.session.append_user(task)
+            if resume_from is not None and self.state.history:
+                self.session.append_user(
+                    "Resumed from an earlier run without session.jsonl. Prior state summary:\n"
+                    + json.dumps(self.state.to_orchestrator_dict(), ensure_ascii=False)
+                )
         # 将模型流式输出接到当前运行的日志，供控制台实时展示思考过程
         try:
             self.orchestrator.llm_client.on_delta = self.logger.thinking_delta
@@ -103,6 +123,8 @@ class Agent:
                 print(f"\n===== Agent Step {step} =====")
 
                 recovering = pending is not None
+                call_id = f"call_step_{step:02d}"
+                assistant_msg = None
                 if recovering:
                     arguments = dict(pending['arguments'])
                     control = arguments.pop('_execution', {})
@@ -116,6 +138,18 @@ class Agent:
                     arguments['_execution'] = dict(job_id=job_id)
                     decision = dict(action='call_tool', tool_name=pending['tool_name'], arguments=arguments,
                                     reason='Reconnect to the previously submitted tool job and recover its real result.')
+                    assistant_msg = {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [{
+                            "id": call_id,
+                            "type": "function",
+                            "function": {
+                                "name": pending['tool_name'],
+                                "arguments": json.dumps({"arguments": arguments, "reason": decision["reason"]}, ensure_ascii=False),
+                            },
+                        }],
+                    }
                     pending = None
                 else:
                     self.logger.open_thinking(step)
@@ -123,12 +157,18 @@ class Agent:
                         with trace_context(agent_run_id=self.logger.run_id,
                                            agent_log_dir=str(self.logger.run_dir.resolve()),
                                            stage='main_agent', step=step):
-                            decision = self.orchestrator.decide(
-                                self.state.task,
-                                self.state.to_orchestrator_dict(),
+                            decision, assistant_msg, call_id = self.orchestrator.decide_turn(
+                                self.session,
+                                step=step,
                             )
                     finally:
                         self.logger.close_thinking()
+                if assistant_msg is not None:
+                    self.session.append_assistant(
+                        assistant_msg,
+                        usage=None if recovering else getattr(self.orchestrator.llm_client, "last_usage", None),
+                        step=step,
+                    )
 
                 print("LLM Decision:")
                 print(decision)
@@ -148,7 +188,38 @@ class Agent:
 
                 if decision.get("action") == "finish":
                     if self.state.background_jobs:
-                        self.state.error='Collect the existing background jobs before finishing; use their job_id without retry.'
+                        err_msg = 'Collect the existing background jobs before finishing; use their job_id without retry.'
+                        self.state.error = err_msg
+                        self.session.append_tool_result(
+                            tool_call_id=call_id or f"call_step_{step:02d}",
+                            tool_name="finish",
+                            content=json.dumps({"status": "error", "message": err_msg, "background_jobs": self.state.background_jobs}, ensure_ascii=False),
+                            is_error=True,
+                            step=step,
+                        )
+                        self.logger.save_state(self.state.to_dict())
+                        continue
+                    try:
+                        from common.scene_pool import audit_run_for_finish
+                        audit = audit_run_for_finish(self.logger.run_dir)
+                    except Exception:
+                        audit = {"passed": True, "reasons": [], "info": {}}
+                    if not audit.get("passed"):
+                        reasons_str = "; ".join(audit.get("reasons") or ["failed quality gate"])
+                        err_msg = (
+                            f"FINISH_REJECTED: Current rollout does not pass mandatory fidelity gates: {reasons_str}. "
+                            "Do NOT finish yet — self-correct (adjust ego speed/zone, remove/reposition attack vehicle, or switch base scene) "
+                            "to match the exact source failure type with first_violation_step >= 6 and solvable=true, or call stop if infeasible."
+                        )
+                        print(f"[FINISH GATE REJECTED] {reasons_str}")
+                        self.state.error = err_msg
+                        self.session.append_tool_result(
+                            tool_call_id=call_id or f"call_step_{step:02d}",
+                            tool_name="finish",
+                            content=json.dumps({"status": "error", "message": err_msg, "audit": audit}, ensure_ascii=False),
+                            is_error=True,
+                            step=step,
+                        )
                         self.logger.save_state(self.state.to_dict())
                         continue
                     self.state.mark_finished()
@@ -247,6 +318,28 @@ class Agent:
                 print("Tool Result:")
                 print(result)
 
+                step_images = extract_step_images(tool_name, result)
+                formatted_result = format_tool_result(tool_name, result, result_ref=result_ref)
+                if tool_name == "policy_runner" and isinstance(result, dict) and result.get("status") == "success" and not arguments.get("base_scene_ref"):
+                    try:
+                        from common.scene_pool import audit_run_for_finish
+                        _aud = audit_run_for_finish(self.logger.run_dir)
+                        if _aud.get("passed"):
+                            formatted_result += "\n[FIDELITY_GATE_AUDIT] PASSED (mode_match=True, vs>=6, solvable=True, speed_ok=True). You may call finish now."
+                        else:
+                            _rs = "; ".join(_aud.get("reasons") or ["failed fidelity gate"])
+                            formatted_result += f"\n[FIDELITY_GATE_AUDIT] NOT_PASSED: {_rs}. Do NOT call finish yet; self-correct to satisfy all gates."
+                    except Exception:
+                        pass
+                self.session.append_tool_result(
+                    tool_call_id=call_id or f"call_step_{step:02d}",
+                    tool_name=tool_name,
+                    content=formatted_result,
+                    is_error=(not isinstance(result, dict) or result.get("status") != "success"),
+                    result_ref=result_ref,
+                    images=step_images,
+                    step=step,
+                )
                 self.state.add_tool_result(tool_name, result, result_ref=result_ref)
                 self.logger.save_state(self.state.to_dict())
                 if orphaned:

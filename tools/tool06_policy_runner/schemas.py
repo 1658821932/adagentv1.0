@@ -10,6 +10,7 @@ PositiveFloat = Annotated[float, Field(gt=0)]
 class Input(InputModel):
     model_config = ConfigDict(json_schema_extra={'required': []})
 
+    base_scene_ref: NonEmptyStr | None = Field(default=None, description='Optional Tool 04 output.json path to run a lightweight unedited current-policy closed-loop rollout (for obtaining ego_sim_frames_path & rollout_bev_image before adding an attack vehicle).')
     attack_result: dict[str, Any] | NonEmptyStr | None = Field(default=None, description='Optional Tool 05 attack_vehicle_editor result, envelope or result_ref path; automatically populates scenario_data_folder_path, asset_folder_path, scenario_pkl_file_name and collision_target_track.')
     execution_mode: Literal['native', 'pdm_closed_loop'] = Field(default='native', description='Native full simulation or the independent PDM closed-loop challenge.')
     collision_target_track: NonEmptyStr | None = Field(default=None, description='Native mode: exact attack track from tool05. Return actual post-takeover body-contact evidence independently of PDM score, fault attribution and road compliance. Use tool05 simulation_input with original ego history for attack testing.')

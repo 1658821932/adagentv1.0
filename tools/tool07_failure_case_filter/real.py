@@ -9,7 +9,21 @@ from mcp_servers.worldengine.adapter.service import filter_failure_cases
 
 
 def _export_keyframe_strip(result_dir: Path) -> str | None:
-    cams = sorted(result_dir.glob("**/CAM_F0/*.jpg")) + sorted(result_dir.glob("**/CAM_F0/*.png"))
+    cams = []
+    meta_pkls = sorted(result_dir.glob("**/meta_datas/*.pkl"))
+    if meta_pkls:
+        try:
+            import pickle
+            frs = pickle.loads(meta_pkls[0].read_bytes())
+            blobs_root = meta_pkls[0].parents[1] / "sensor_blobs"
+            for fr in frs:
+                dp = (fr.get("cams") or {}).get("CAM_F0", {}).get("data_path")
+                if dp and (blobs_root / dp).is_file():
+                    cams.append(blobs_root / dp)
+        except Exception:
+            cams = []
+    if not cams:
+        cams = sorted(result_dir.glob("**/CAM_F0/*.jpg")) + sorted(result_dir.glob("**/CAM_F0/*.png"))
     if not cams:
         return None
     idxs = sorted({0, len(cams) // 2, len(cams) - 1})
@@ -25,39 +39,58 @@ def _export_keyframe_strip(result_dir: Path) -> str | None:
     return str(out)
 
 
-def _export_rollout_bev(result_dir: Path, scenario_pkl: str | None) -> str | None:
-    sim_path = result_dir.parent / "ego_sim_frames.json"
-    if not sim_path.is_file() or not scenario_pkl:
-        return None
-    report_path = Path(str(scenario_pkl)).expanduser().parent / "export-report.json"
-    if not report_path.is_file():
-        return None
-    src_frames_path = Path(str(json.loads(report_path.read_text()).get("source_frames", "")))
-    if not src_frames_path.is_file():
-        return None
-    sim_frames = json.loads(sim_path.read_text())
-    src_frames = json.loads(src_frames_path.read_text())
-    if not isinstance(sim_frames, list) or not isinstance(src_frames, list) or not sim_frames:
-        return None
-    merged = []
-    for i, sf in enumerate(sim_frames):
-        if i >= len(src_frames):
-            break
-        item = dict(src_frames[i])
-        mat = sf.get("ego2global")
-        if mat is not None:
-            item["ego2global"] = mat
-            item["ego2global_translation"] = [mat[0][3], mat[1][3], mat[2][3]]
-        merged.append(item)
-    rollout_json = result_dir / "acceptance_rollout_frames.json"
-    rollout_json.write_text(json.dumps(merged))
+def _read_first_violation_step(result_dir: Path) -> int | None:
+    import csv, math
+    for pat in ("**/all_scenes_pdm_averages_NR.csv", "**/all_scenes_pdm_averages_R.csv"):
+        for csv_p in sorted(result_dir.glob(pat)):
+            try:
+                with csv_p.open("r", newline="") as f:
+                    for row in csv.DictReader(f):
+                        raw = (row.get("first_violation_step") or "").strip()
+                        if not raw or raw.lower() in ("none", "nan", "null"):
+                            continue
+                        val = float(raw)
+                        if math.isfinite(val) and val >= 0:
+                            return int(round(val))
+            except Exception:
+                continue
+    return None
+
+
+def _export_rollout_bev(
+    result_dir: Path,
+    scenario_pkl: str | None = None,
+    *,
+    violation_step: int | None = None,
+) -> str | None:
     from tools.tool04_edit_planner.real import _render_retrieved_bev
-    rendered = _render_retrieved_bev(rollout_json, result_dir)
-    bev = Path(str(rendered.get("bev_image", "")))
-    if rendered.get("ok") and bev.is_file():
-        out = result_dir / "acceptance_rollout_bev.png"
-        bev.replace(out)
-        return str(out)
+    vstep = violation_step if violation_step is not None else _read_first_violation_step(result_dir)
+    # Prefer the true simulated openscene_format/meta_datas/*.pkl so ego2global and all actor gt_boxes share the exact same closed-loop frame!
+    meta_pkls = [p for p in sorted(result_dir.glob("**/meta_datas/*.pkl")) if p.name != "combined.pkl"]
+    sample_root = None
+    if scenario_pkl:
+        report_path = Path(str(scenario_pkl)).expanduser().parent / "export-report.json"
+        if report_path.is_file():
+            try:
+                src_fp = Path(str(json.loads(report_path.read_text()).get("source_frames", "")))
+                if src_fp.is_file():
+                    sample_root = src_fp.parent.parent
+            except Exception:
+                pass
+    if meta_pkls:
+        rendered = _render_retrieved_bev(
+            meta_pkls[0],
+            result_dir,
+            sample_root=sample_root,
+            max_frames=16,
+            other_max_frames=16,
+            violation_step=vstep,
+        )
+        bev = Path(str(rendered.get("bev_image", "")))
+        if rendered.get("ok") and bev.is_file():
+            out = result_dir / "acceptance_rollout_bev.png"
+            bev.replace(out)
+            return str(out)
     return None
 
 

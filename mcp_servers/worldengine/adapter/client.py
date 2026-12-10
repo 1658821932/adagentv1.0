@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from mcp_servers.runtime import runtime_task, current_run
 import json
+import os
 import subprocess
 from mcp_servers.process import run_logged
 from pathlib import Path
@@ -14,6 +15,29 @@ from .evaluation_horizon import DEFAULT_NATIVE_HISTORY, DEFAULT_NATIVE_FRAMES
 from .policy_behavior import export_ego_sim_frames, read_pdm_subscores, summarize_policy_behavior
 
 REWARD_LOOKAHEAD_FRAMES = 8
+
+
+def _extract_scene_pdm_scores(pdm_subscores, *, is_batch=False, batch_results=None):
+    scores = []
+    if is_batch and isinstance(batch_results, dict):
+        for row in batch_results.values():
+            if isinstance(row, dict) and isinstance(row.get("score"), (int, float)) and not isinstance(row.get("score"), bool):
+                scores.append(float(row["score"]))
+        if scores:
+            return scores
+    if isinstance(pdm_subscores, dict):
+        scenes = pdm_subscores.get("scenes")
+        if isinstance(scenes, dict):
+            for row in scenes.values():
+                if isinstance(row, dict) and isinstance(row.get("score"), (int, float)) and not isinstance(row.get("score"), bool):
+                    scores.append(float(row["score"]))
+        if not scores:
+            overall = pdm_subscores.get("overall_average")
+            if isinstance(overall, dict) and isinstance(overall.get("score"), (int, float)) and not isinstance(overall.get("score"), bool):
+                scores.append(float(overall["score"]))
+        if not scores and isinstance(pdm_subscores.get("score"), (int, float)) and not isinstance(pdm_subscores.get("score"), bool):
+            scores.append(float(pdm_subscores["score"]))
+    return scores
 
 
 @runtime_task("worldengine", "policy")
@@ -136,7 +160,28 @@ def run_policy(input_data: dict) -> dict:
         import shutil
         plan_csv = Path(result["result_dir"]) / "plan_traj/plan_idx.csv"
         reward_dir = rollout / "pdms_pkl"
+        try:
+            failure_threshold = float(os.getenv("ADAGENT_PDM_FAILURE_THRESHOLD", "0.5"))
+        except ValueError:
+            failure_threshold = 0.5
         if not list(reward_dir.glob("*_scores.pkl")):
+            scene_scores = _extract_scene_pdm_scores(
+                pdm_subscores,
+                is_batch=bool(input_data.get("batch_scenario_pkls")),
+                batch_results=result.get("batch_results") if isinstance(result.get("batch_results"), dict) else None,
+            )
+            if scene_scores and all(s >= failure_threshold for s in scene_scores):
+                result["reward_dir"] = str(reward_dir)
+                result["candidate_rewards_present"] = False
+                result["rlft_training_data"] = None
+                result["rlft_data_report"] = {
+                    "status": "skipped_non_failure",
+                    "eligible_scene_count": 0,
+                    "eligible_scene_anchors": [],
+                    "max_pdm_score": failure_threshold,
+                    "reason": f"Skipped 8192-vocab dense reward scoring because all scenes had PDM >= {failure_threshold:g}.",
+                }
+                return result
             raise RuntimeError("RL rollout completed without candidate reward files")
         if not plan_csv.is_file():
             raise RuntimeError("RL rollout is missing the actual plan_idx.csv")

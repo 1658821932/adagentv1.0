@@ -4,6 +4,7 @@ import json
 import mimetypes
 from pathlib import Path
 from importlib import import_module
+from agent.context import compact_if_needed, project_to_llm_messages
 from agent.llm_client import LLMClient
 from agent.schemas import validate_decision
 from agent.tool_descriptions import get_tool_descriptions, get_function_tools
@@ -24,6 +25,8 @@ def _collect_step_images(state):
     elif tool == "edit_planner":
         ev = payload.get("evidence") or {}
         specs = [("source_failure_bev", ev.get("source_bev_image")), ("retrieved_base_bev", payload.get("retrieved_bev_image") or ev.get("retrieved_bev_image"))]
+    elif tool == "policy_runner":
+        specs = [("rollout_bev", payload.get("rollout_bev_image"))]
     elif tool == "failure_case_filter":
         specs = [("rollout_bev", payload.get("rollout_bev_image")), ("edited_keyframes", payload.get("keyframe_grid_image"))]
     images = []
@@ -142,3 +145,68 @@ class Orchestrator:
                 "Use finish/stop with a nonempty reason when appropriate. Errors: "+json.dumps(errors,ensure_ascii=False)})
         return dict(action="error",error_type="decision_validation_failed",
                     validation_errors=errors,reason="Function call failed validation after configured correction attempts")
+
+    def decide_turn(self, session, *, step=None):
+        """Native conversational turn: compact if needed -> project session -> call functions."""
+        compact_if_needed(session, self.llm_client)
+        system_prompt = Path(__file__).with_name("prompt.md").read_text(encoding="utf-8").strip()
+        errors = []
+        for attempt in range(self.decision_correction_attempts + 1):
+            conversation = project_to_llm_messages(system_prompt, session)
+            with trace_context(decision_attempt=attempt + 1):
+                response = self.llm_client.call_functions(conversation, self.functions)
+            decision, errors = self._parse_and_validate(response)
+            message = response["message"]
+            calls = message.get("tool_calls") or []
+            if not errors:
+                call_id = calls[0]["id"] if calls and "id" in calls[0] else f"call_step_{step or 0}"
+                return decision, message, call_id
+            if attempt == self.decision_correction_attempts:
+                break
+            # Record invalid attempt & native tool error directly into the session for self-correction
+            if calls:
+                session.append_assistant(
+                    message,
+                    usage=getattr(self.llm_client, "last_usage", None),
+                    step=step,
+                )
+                for call in calls:
+                    session.append_tool_result(
+                        tool_call_id=call["id"],
+                        tool_name=call.get("function", {}).get("name") or "unknown",
+                        content=json.dumps(
+                            {
+                                "status": "error",
+                                "executed": False,
+                                "validation_errors": errors,
+                                "hint": "Correct the validation errors and call exactly one declared function.",
+                            },
+                            ensure_ascii=False,
+                        ),
+                        is_error=True,
+                        step=step,
+                    )
+            else:
+                continuation = dict(message)
+                continuation.pop("tool_calls", None)
+                continuation["content"] = message.get("content") or "No function call."
+                session.append_assistant(
+                    continuation,
+                    usage=getattr(self.llm_client, "last_usage", None),
+                    step=step,
+                )
+                session.append_user(
+                    "No tool was executed. Correct the validation errors and call exactly one declared function. "
+                    "Use finish/stop with a nonempty reason when appropriate. Errors: "
+                    + json.dumps(errors, ensure_ascii=False)
+                )
+        return (
+            dict(
+                action="error",
+                error_type="decision_validation_failed",
+                validation_errors=errors,
+                reason="Function call failed validation after configured correction attempts",
+            ),
+            None,
+            None,
+        )

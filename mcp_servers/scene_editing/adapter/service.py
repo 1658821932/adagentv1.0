@@ -184,7 +184,14 @@ def backend_api_env(command, environment, component="attack_editor"):
             scope = manifest.get('scope')
             if not isinstance(scope,str) or not re.fullmatch(r'[A-Za-z0-9_-]+',scope):
                 raise ValueError('Attack budget requires a valid execution scope')
-            result['ADVERSARIAL_ATTACK_SESSION'] = str(Path(job_dir).parent/'attack-budgets'/scope)
+            scene_key = 'default'
+            for i_arg, part in enumerate(command):
+                if part in ('--scene', '--scene-dir', '--input') and i_arg + 1 < len(command):
+                    cand_s = Path(str(command[i_arg + 1])).name
+                    if re.fullmatch(r'[A-Za-z0-9_.-]+', cand_s):
+                        scene_key = cand_s[:48]
+                        break
+            result['ADVERSARIAL_ATTACK_SESSION'] = str(Path(job_dir).parent/'attack-budgets'/f"{scope}__{scene_key}")
         public_root = public_pipeline_root()
         # Clear inherited values: this path is owned exclusively by the adapter.
         result.pop('ADVERSARIAL_FULL_PIPELINE_ROOT', None)

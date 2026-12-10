@@ -187,7 +187,7 @@ def _build_task_prompt(simulation: str, token: str, round_idx: int, prev_bucket:
     base = (
         f"请分析仿真批次 {simulation} 中的失败场景 {token}，"
         f"从本地数据集检索合适底场景并构造同类失败合成场景，"
-        f"通过 policy_runner (tool06) 进行闭环评估（目标 PDM < {pdm_threshold}，无前 6 帧早死即 first_violation_step 为 null 或 >= 6，且可解 solvable=true；满足即可直接 finish）。"
+        f"通过 policy_runner (tool06) 进行闭环评估（硬门禁：PDM < {pdm_threshold}、严格同类违规即 collision 须 NC<1.0 且 road_departure 须 DAC<1.0、first_violation_step 必须 >= 6 不可为 null、自车初速贴近源场景且在 3DGS 覆盖区内、可解 solvable=true；全部满足后才可 finish）。"
     )
     if round_idx == 2 and prev_bucket == "class_2_retry_speed":
         base += " 这是第二轮二类补救任务：上一轮已测出高分未失败或过早违规，请优先调整自车历史初速或更换更合适的底场景与攻击策略。"
