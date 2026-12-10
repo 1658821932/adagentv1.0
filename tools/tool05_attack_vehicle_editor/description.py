@@ -4,18 +4,18 @@ from .schemas import Input, Output
 
 DESCRIPTION = make_description(
     name="attack_vehicle_editor",
-    description="纯粹的原子场景编辑工具（全链路唯一内置 SubAgent 搜索的工具）：支持 edit_ego（修改自车 0-1.5s 速度或起终点位姿）与 add_attack_vehicle（在当前待测策略真实闭环自车轨迹上搜索并新增攻击车），不内置黑盒仿真，把每步反馈与自纠错权完整交还主 Agent。",
-    when_to_use="1) 只改自车或先改自车：看完 Tool 04 静态 BEV 后直接调 edit_ego=true；2) 新增攻击车：先用 Tool 06 跑一次当前策略闭环拿到真实自车闭环 BEV 与 ego_sim_frames_path，主 Agent 看完闭环 BEV 确认无偏差后，再带 ego_reference_frames_path 与 attack_zone 调 add_attack_vehicle=true。",
+    description="统一自主场景编辑器：推荐传入 attack_input_ref + autonomous_goal，由内部四工具编排器按需自由组合 delete_vehicles（零拷贝删动态车）、edit_ego（精确 3D 重投影改自车）、add_attack_vehicle（内置自动轻量预仿真刷新自车轨迹）与 verify_attack（独立闭环验证），直至复现目标失败。同时兼容底层原子开关调用。",
+    when_to_use="Tool 04 (edit_planner) 粗判通过后直接调用，传入 attack_input_ref（Tool 04 output.json）与 autonomous_goal（清晰描述目标失败机制、自车状态与交互需求）。",
     input_model=Input,
     output_model=Output,
     handoff={
-        "input": "传入 Tool 04 的 output.json 作为 attack_input_ref，按需设置 edit_ego 或 add_attack_vehicle；add_attack_vehicle=true 时必须传入前一步 Tool 06 返回的 ego_reference_frames_path。",
-        "output": "completed 时将 simulation_input 交给 policy_runner (Tool 06) 跑闭环并看回放 BEV 做决策/自纠错；unable_to_complete 时按返回原因调整参数或换底场景。",
+        "input": "推荐只传 attack_input_ref + autonomous_goal（无需主 Agent 手动预跑 base_scene_ref 闭环或写死删车/自车/攻击车顺序）。",
+        "output": "Tool 05 返回经内部 verify_attack 确认后的编辑场景结果后，交给 policy_runner (Tool 06, with_dense_reward_manager=true) 导出正式 RLFT 训练包并做最终验收。",
     },
     rules=[
-        "Tool 05 不偷偷跑闭环仿真；所有闭环仿真由主 Agent 显式调 Tool 06 完成并亲眼看回放 BEV 自纠错。",
-        "只有新增攻击车（add_attack_vehicle=true）之前才必须先用 Tool 06 跑当前策略闭环拿到 ego_reference_frames_path；单车改自车直接 edit_ego=true 后进 Tool 06 评测。",
-        "自车与攻击车采用统一范式：主 Agent 只需给粗略范围圈（ego_zone / attack_zone）+ 高层意图（ego_instruction / attack_instruction），Tool 05 内部 SubAgent 自由搜索位姿与轨迹并通过物理硬校验（不强制锁死车道中心线，支持靠右起步汇入中间、换道、偏置等动作）；只沿原车道调速则仅传 ego_target_speed_mps。",
-        "不提供 edit_existing。",
+        "优先使用 autonomous_goal 模式，把删车清障、改自车、加攻击车及闭环验证交给 Tool 05 内部自由协同。",
+        "delete_vehicles 仅删除 deletable=true 的动态刚体车（零残影），绝不删静态烘培车。",
+        "三个编辑工具支持任意顺序无损叠加（例如加完攻击车验证未撞上后，可直接补调 edit_ego 保留攻击车再验证）。",
+        "若添加了攻击车，add_attack_vehicle 内部会自动先轻量仿真刷新自车轨迹，且收尾必经 verify_attack 验证。",
     ],
 )
