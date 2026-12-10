@@ -306,7 +306,7 @@ SYSTEM_PROMPT = (
     "完成目标后调用 `finish_edit` 提交最终场景。\n\n"
     "核心原则：\n"
     "- 先看清周围车辆表（lon_m>0 在自车前方，lat_m>0 在自车左侧、lat_m<0 在自车右侧，|lat_m|<=1.5m 在同车道）。\n"
-    "- 若同车道正前方或目标交互区域有 `deletable=true` 背景车挡路，主动先 `delete_vehicles` 清障。\n"
+    "- 若同车道正前方或目标交互区域有 `deletable=true` 背景车挡路，可先 `delete_vehicles` 清障。\n"
     "- 不需要改自车就不要调 `edit_ego`；但若 `verify_attack` 显示自车太慢提前刹停，完全可以直接补调 `edit_ego` 提速再 `verify_attack`，无需重做攻击车！\n"
     "- **只要添加了攻击车，最后一步必须经由 `verify_attack` 确认闭环效果**。"
 )
@@ -514,7 +514,7 @@ def run_autonomous_edit(
                 else:
                     tool_out = {
                         "status": "error",
-                        "error": (res.get("error") or {}).get("message", str(res))[:300],
+                        "error": (res.get("error") or {}).get("message", str(res)),
                         "hint": "若因与前景/邻道背景车碰撞失败，可检查 remaining deletable=true 车辆并先 delete_vehicles 清障。",
                     }
                 trace.append({"step": step, "tool": fn_name, "args": args, "result": tool_out, "elapsed_s": round(time.monotonic() - t0, 2)})
@@ -588,14 +588,11 @@ def run_autonomous_edit(
                         }
                     else:
                         inner = res.get("result") or {}
-                        err_msg = inner.get("reason") or (res.get("error") or {}).get("message") or str(res)
-                        rem_del = [v for v in _summarize_scene_vehicles(work_frames, deletable_set) if v["deletable"]][:8]
+                        err_msg = str(inner.get("reason") or (res.get("error") or {}).get("message") or res)
                         tool_out = {
                             "status": "unable_to_complete",
                             "stop_reason": inner.get("stop_reason"),
-                            "reason": str(err_msg)[:300],
-                            "deletable_vehicles_remaining": rem_del,
-                            "hint": "若是因周围背景车拥堵/碰撞导致无法放车，请先调 delete_vehicles 删掉冲突的 deletable=true 车辆再重试。",
+                            "reason": err_msg,
                         }
                 trace.append({"step": step, "tool": fn_name, "args": args, "result": tool_out, "elapsed_s": round(time.monotonic() - t0, 2)})
                 messages.append({"role": "tool", "tool_call_id": tc_id, "name": fn_name, "content": json.dumps(tool_out, ensure_ascii=False)})
