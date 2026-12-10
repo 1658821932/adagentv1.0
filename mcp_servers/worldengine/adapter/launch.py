@@ -86,6 +86,11 @@ def build_commands(args, environ):
              '--socket',env['ADAGENT_VAD_PREWARM_SOCKET'],'--',*cold_alg]
     env["PYTHONPATH"] = os.pathsep.join([str(simroot), str(algroot), str(project)])
     env["PYTHONUNBUFFERED"] = "1"
+    for _cand_dir in (folder.resolve(), folder.resolve().parent):
+        _dt_json = _cand_dir / "deleted_tracks.json"
+        if _dt_json.is_file():
+            env["WE_DELETED_TRACKS_JSON"] = str(_dt_json.resolve())
+            break
     effective = {"collision_only": collision_only, "scenario_file": str(scenario_file), "num_history": history, "num_future": future,
                  "native_libraries": {"directory": env.get('WORLDENGINE_LIBRARY_DIR'),
                                       "search_path": env.get('LD_LIBRARY_PATH')},
