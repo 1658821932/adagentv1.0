@@ -1008,7 +1008,17 @@ def render_scene_bev(
         axis.set_xlabel("x from E0 (m)   <- EGO LEFT   |   EGO RIGHT ->", fontweight="bold")
         axis.set_ylabel("y from E0 (m)   ^ EGO FORWARD at t=0", fontweight="bold")
         _ev0, _evv = ego_kin.get("speed_start_mps"), ego_kin.get("speed_violation_mps")
-        axis.text(ox_m, oy_m - 3.6, f"EGO {_ev0}->{_evv}m/s", fontsize=7.5, fontweight="bold", color="#b45309",
+        if end_frame == 0 and len(frames) >= 2:
+            _p0, _p1 = frames[0].get("ego2global"), frames[1].get("ego2global")
+            _dt01 = ((frames[1].get("timestamp") or 0) - (frames[0].get("timestamp") or 0)) / 1e6
+            if _p0 and _p1 and _dt01 > 0:
+                _v0_true = math.hypot(float(_p1[0][3]) - float(_p0[0][3]), float(_p1[1][3]) - float(_p0[1][3])) / _dt01
+                _ego_lbl = f"EGO v0={_v0_true:.1f}m/s"
+            else:
+                _ego_lbl = "EGO (t=0)"
+        else:
+            _ego_lbl = f"EGO {_ev0}->{_evv}m/s"
+        axis.text(ox_m, oy_m - 3.6, _ego_lbl, fontsize=7.5, fontweight="bold", color="#b45309",
                   ha="center", va="top", bbox=dict(boxstyle="round,pad=0.18", fc="white", ec="#eab308", alpha=0.9), zorder=15)
         if culprit_track is not None:
             for _ar in actor_records:
