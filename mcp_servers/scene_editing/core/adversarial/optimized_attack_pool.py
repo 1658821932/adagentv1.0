@@ -185,57 +185,54 @@ def construct_pool(editor, arguments, connector_plan=None):
                         if _record_screened(record, candidate):
                             break
         if not any(item.get('pdm_probe_eligible') for item in verified):
-            try:
-                from post_contact_continuation import is_post_contact_repairable, repair_post_contact_controls
-                repair_candidates = [
-                    item for item in sorted(
-                        verified,
-                        key=lambda c: (len(c['failed_checks']), goal_cost(c['construction_goal']['dense']), c['guidance_cost']),
-                    )
-                    if is_post_contact_repairable(item, editor, arguments)
-                ]
-                repair_deadline = time.monotonic() + float(os.getenv('ADAGENT_POST_CONTACT_REPAIR_BUDGET_S', '8.0'))
-                for item in repair_candidates[:3]:
-                    rem_budget = repair_deadline - time.monotonic()
-                    if rem_budget <= 0.3:
-                        break
-                    src_rec = records.get(item['attempt_id'])
-                    if src_rec is None:
-                        continue
-                    repaired = repair_post_contact_controls(
-                        editor,
-                        src_rec['controls'],
-                        parent_candidate_id=arguments['parent_candidate_id'],
-                        initial_pose_adjustment=src_rec.get('initial_pose_adjustment'),
-                        first_contact_time_s=float(item['first_contact_time_s']),
-                        arguments=arguments,
-                        time_budget_s=min(4.0, rem_budget),
-                    )
-                    if repaired is None:
-                        continue
-                    new_controls, new_cand, cont_tag = repaired
-                    new_aid = f"{item['attempt_id']}_cont"
-                    new_rec = dict(src_rec, attempt_id=new_aid, controls=new_controls, continuation_source=cont_tag)
-                    records[new_aid] = new_rec
-                    new_cand['candidate_id'] = None
-                    new_cat = (
-                        'goal_candidate' if new_cand['reference_screen_passed'] and new_cand['construction_goal']['goal_met']
-                        else 'fallback' if new_cand['reference_screen_passed'] else 'repair_material'
-                    )
-                    verified.append(dict(
-                        category=new_cat,
-                        attempt_id=new_aid,
-                        guidance_cost=src_rec['guidance_cost'],
-                        search_metrics=src_rec.get('search_metrics', {}),
-                        search_phase=src_rec.get('search_phase'),
-                        continuation_source=cont_tag,
-                        **new_cand,
-                    ))
-                    if new_cat == 'goal_candidate':
-                        strict_stop_reason = 'post_contact_continuation_repaired'
-                        break
-            except Exception:
-                pass
+            from post_contact_continuation import is_post_contact_repairable, repair_post_contact_controls
+            repair_candidates = [
+                item for item in sorted(
+                    verified,
+                    key=lambda c: (len(c['failed_checks']), goal_cost(c['construction_goal']['dense']), c['guidance_cost']),
+                )
+                if is_post_contact_repairable(item, editor, arguments)
+            ]
+            repair_deadline = time.monotonic() + float(os.getenv('ADAGENT_POST_CONTACT_REPAIR_BUDGET_S', '8.0'))
+            for item in repair_candidates[:3]:
+                rem_budget = repair_deadline - time.monotonic()
+                if rem_budget <= 0.3:
+                    break
+                src_rec = records.get(item['attempt_id'])
+                if src_rec is None:
+                    continue
+                repaired = repair_post_contact_controls(
+                    editor,
+                    src_rec['controls'],
+                    parent_candidate_id=arguments['parent_candidate_id'],
+                    initial_pose_adjustment=src_rec.get('initial_pose_adjustment'),
+                    first_contact_time_s=float(item['first_contact_time_s']),
+                    arguments=arguments,
+                    time_budget_s=min(4.0, rem_budget),
+                )
+                if repaired is None:
+                    continue
+                new_controls, new_cand, cont_tag = repaired
+                new_aid = f"{item['attempt_id']}_cont"
+                new_rec = dict(src_rec, attempt_id=new_aid, controls=new_controls, continuation_source=cont_tag)
+                records[new_aid] = new_rec
+                new_cand['candidate_id'] = None
+                new_cat = (
+                    'goal_candidate' if new_cand['reference_screen_passed'] and new_cand['construction_goal']['goal_met']
+                    else 'fallback' if new_cand['reference_screen_passed'] else 'repair_material'
+                )
+                verified.append(dict(
+                    category=new_cat,
+                    attempt_id=new_aid,
+                    guidance_cost=src_rec['guidance_cost'],
+                    search_metrics=src_rec.get('search_metrics', {}),
+                    search_phase=src_rec.get('search_phase'),
+                    continuation_source=cont_tag,
+                    **new_cand,
+                ))
+                if new_cat == 'goal_candidate':
+                    strict_stop_reason = 'post_contact_continuation_repaired'
+                    break
         verified.sort(key=lambda candidate: (
             0 if candidate['category']=='goal_candidate' else 1 if candidate['category']=='fallback' else 2,
             len(candidate['failed_checks']), goal_cost(candidate['construction_goal']['dense']), candidate['guidance_cost']))

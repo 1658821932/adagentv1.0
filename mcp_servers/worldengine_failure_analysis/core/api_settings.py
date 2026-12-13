@@ -37,6 +37,13 @@ def get_profile(name="kimi", *, require_key=False, environ=None, config_path=Non
         key = env.get(profile["api_key_env"]) or (env.get("LLM_API_KEY") if name == "kimi" and not unified else None)
         if not key:
             raise RuntimeError(profile["api_key_env"] + " is required for API profile " + name)
+        keys = [k.strip() for k in key.split(",") if k.strip()]
+        if len(keys) > 1:
+            pinned = env.get("ADAGENT_API_KEY_INDEX", "").strip()
+            idx = int(pinned) if pinned else os.getpid()
+            key = keys[idx % len(keys)]
+        elif keys:
+            key = keys[0]
         profile["api_key"] = key
     return profile
 

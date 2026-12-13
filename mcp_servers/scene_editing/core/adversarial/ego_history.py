@@ -277,6 +277,27 @@ def prepare(scene,output,targets,acceptance,*,route=None):
             if abs(bx-ax)>0.10 or abs(by-ay)>0.10 or abs(dy)>1e-3:
                 raise ValueError('Ego history changed another actor in world coordinates')
     (output/'metadata/frames.json').write_text(json.dumps(changed))
+    official_map = output/'metadata/map_drivable_official.json'
+    if official_map.is_file():
+        road_data = json.loads(official_map.read_text(encoding='utf-8'))
+        origin_old = np.asarray(road_data['first_frame_rear_axle_global'], dtype=float)
+        yaw_old = float(road_data['first_frame_yaw_rad'])
+        first_new = np.asarray(changed[0]['ego2global'], dtype=float)
+        origin_new = first_new[:2, 3]
+        yaw_new = float(np.arctan2(first_new[1, 0], first_new[0, 0]))
+        dyaw_origin = float(np.arctan2(np.sin(yaw_new - yaw_old), np.cos(yaw_new - yaw_old)))
+        if not np.allclose(origin_old, origin_new, atol=1e-9, rtol=0) or abs(dyaw_origin) > 1e-9:
+            rot_old = np.array([[np.cos(yaw_old), -np.sin(yaw_old)], [np.sin(yaw_old), np.cos(yaw_old)]])
+            rot_new = np.array([[np.cos(yaw_new), -np.sin(yaw_new)], [np.sin(yaw_new), np.cos(yaw_new)]])
+            shift = origin_old - origin_new
+            for feat in (road_data.get('features') or {}).values():
+                if 'polygon' in feat and feat['polygon']:
+                    pts = np.asarray(feat['polygon'], dtype=float)
+                    pts[:, :2] = (pts[:, :2] @ rot_old.T + shift) @ rot_new
+                    feat['polygon'] = pts.tolist()
+            road_data['first_frame_rear_axle_global'] = origin_new.tolist()
+            road_data['first_frame_yaw_rad'] = yaw_new
+            official_map.write_text(json.dumps(road_data), encoding='utf-8')
     evidence.update(source_scene=str(source),source_frames_sha256=hashlib.sha256((source/'metadata/frames.json').read_bytes()).hexdigest(),
         prepared_scene=str(output.resolve()),
         acceptance_policy=deepcopy(acceptance),

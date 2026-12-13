@@ -15,10 +15,12 @@ def _pick_api_key(env_name: str, raw_value: str) -> str:
     keys = [k.strip() for k in raw_value.split(",") if k.strip()]
     if len(keys) <= 1:
         return keys[0] if keys else ""
+    pinned = os.environ.get("ADAGENT_API_KEY_INDEX", "").strip()
+    if pinned:
+        return keys[int(pinned) % len(keys)]
     with _KEY_RR_LOCK:
-        idx = _KEY_RR_IDX.get(env_name, 0)
-        _KEY_RR_IDX[env_name] = (idx + 1) % len(keys)
-        return keys[idx]
+        idx = _KEY_RR_IDX.setdefault(env_name, os.getpid() % len(keys))
+        return keys[idx % len(keys)]
 from urllib.parse import urlsplit
 
 PROJECT_ROOT = Path(__file__).resolve().parent

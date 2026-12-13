@@ -68,7 +68,7 @@ class LLMClient:
                 "openai package is required to use LLMClient"
             ) from exc
 
-        self.no_output_timeout = float(file_config.get("no_output_timeout", min(60.0, float(self.timeout))))
+        self.no_output_timeout = float(file_config.get("no_output_timeout", float(self.timeout)))
         self.client = OpenAI(
             api_key=self.api_key,
             base_url=self.base_url,
@@ -141,7 +141,7 @@ class LLMClient:
         calls, content, reasoning = {}, [], []
         finish = None
         has_output = False
-        no_output_limit = float(getattr(self, "no_output_timeout", min(60.0, float(getattr(self, "timeout", 300)))))
+        no_output_limit = float(getattr(self, "no_output_timeout", float(getattr(self, "timeout", 300))))
         parameters = self._request_parameters(dict(
             model=self.model, messages=messages, tools=tools,
             tool_choice="required", parallel_tool_calls=False,

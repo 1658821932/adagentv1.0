@@ -229,7 +229,8 @@ def export(source_ref,frozen_scene,output,*,expert_trajectory=None,attack_result
             scene['metadata']['native_export']['shared_history']=dict(end_s=1.5,
                 targets=data['targets'],source_frames_sha256=data['source_frames_sha256'])
         # Known official-map coordinates have an explicit rear-axle/yaw origin.
-        official=source/'metadata/map_drivable_official.json'
+        official=frozen/'metadata/map_drivable_official.json'
+        if not official.is_file():official=source/'metadata/map_drivable_official.json'
         if not official.is_file():raise ValueError('Official map with explicit coordinate provenance is required')
         road=json.loads(official.read_text())
         if not road.get('frame_convention','').startswith('trajectory-local:'):raise ValueError('Unknown official map coordinate convention')
