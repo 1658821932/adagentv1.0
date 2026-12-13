@@ -222,31 +222,8 @@ class DenseRewardManager(BaseManager):
                     "rear_position": np.array(self.agent.rear_vehicle.current_position, copy=True),
                     "current_heading": float(self.agent.current_heading),
                 })
-                if self.current_step == self.num_history + self.num_future - 1:
-                    scene_score = self._current_scene_pdm_score()
-                    scene_id = self.current_scene.get("id") or self.current_scene.get("token")
-                    if scene_score is None or scene_score < self._failure_threshold:
-                        logger.info(
-                            f"Scene {scene_id} failed (PDM={scene_score}); computing deferred 8192-vocab dense rewards "
-                            f"for {len(self._deferred_steps)} steps."
-                        )
-                        for snap in self._deferred_steps:
-                            self._compute_and_save_step(
-                                step_idx=snap["step"],
-                                pdm_closed_trajectory=snap["pdm_closed_trajectory"],
-                                planner_input=snap["planner_input"],
-                                planner_initialization=snap["planner_initialization"],
-                                cached_roadblock_ids=snap["cached_roadblock_ids"],
-                                ego_position=snap["ego_position"],
-                                rear_position=snap["rear_position"],
-                                current_heading=snap["current_heading"],
-                            )
-                    else:
-                        logger.info(
-                            f"Skipping deferred 8192-vocab dense rewards for non-failure scene {scene_id} "
-                            f"(PDM={scene_score:.4f} >= {self._failure_threshold:.2f})."
-                        )
-                    self._deferred_steps = []
+                # Deferred 8192-vocab dense rewards are flushed by BaseEnv AFTER get_sensor()
+                # emits the terminal frame to the external planner, preventing planner wait timeouts.
 
             # # IL_plan_idx
             # self._convert_trajectory()
@@ -261,6 +238,36 @@ class DenseRewardManager(BaseManager):
             # self.openloop_pdm_scores_list.append(score_row)
             # self.save_openloop_pdm_scores()
 
+
+    def flush_deferred_rewards(self):
+        """Compute deferred 8192-vocab dense rewards after the terminal frame has been emitted."""
+        if not self._only_on_failure or not self._deferred_steps:
+            return
+        steps = self._deferred_steps
+        self._deferred_steps = []
+        scene_score = self._current_scene_pdm_score()
+        scene_id = (self.current_scene or {}).get("id") or (self.current_scene or {}).get("token")
+        if scene_score is None or scene_score < self._failure_threshold:
+            logger.info(
+                f"Scene {scene_id} failed (PDM={scene_score}); computing deferred 8192-vocab dense rewards "
+                f"for {len(steps)} steps."
+            )
+            for snap in steps:
+                self._compute_and_save_step(
+                    step_idx=snap["step"],
+                    pdm_closed_trajectory=snap["pdm_closed_trajectory"],
+                    planner_input=snap["planner_input"],
+                    planner_initialization=snap["planner_initialization"],
+                    cached_roadblock_ids=snap["cached_roadblock_ids"],
+                    ego_position=snap["ego_position"],
+                    rear_position=snap["rear_position"],
+                    current_heading=snap["current_heading"],
+                )
+        else:
+            logger.info(
+                f"Skipping deferred 8192-vocab dense rewards for non-failure scene {scene_id} "
+                f"(PDM={scene_score:.4f} >= {self._failure_threshold:.2f})."
+            )
 
     def compute_pdm_scores(self, pdm_closed_trajectory):
         """Compute PDM scores"""

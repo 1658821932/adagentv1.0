@@ -312,6 +312,8 @@ class BaseEnv:
         # set truncation flag
         truncateds = self.engine.episode_step >= self.engine.global_config['num_history'] + self.engine.global_config['num_future'] - 1
         if truncateds:
+            if 'dense_reward_manager' in self.engine.managers:
+                self.engine.managers['dense_reward_manager'].flush_deferred_rewards()
             # Flush the BEV clip every episode; the next reset clears its buffer.
             if getattr(self.engine.global_config, 'visualize_BEV', False):
                 self.engine.managers['agent_manager'].output_gif()

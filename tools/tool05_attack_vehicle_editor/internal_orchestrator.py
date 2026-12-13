@@ -7,6 +7,7 @@ import math
 import time
 import uuid
 from pathlib import Path
+from common.llm_audit import record_tool_exchange
 from typing import Any
 
 from common.vehicle_deletion import (
@@ -428,7 +429,9 @@ def run_autonomous_edit(
                         trace.append({"step": step, "tool": "auto_verify_attack", "args": {}, "result": v_out, "elapsed_s": v_out.get("elapsed_s", 0)})
                 finished = True
                 tool_out = {"status": "finished", "summary": args.get("summary", ""), "last_verify": last_verify_result}
-                trace.append({"step": step, "tool": fn_name, "args": args, "result": tool_out, "elapsed_s": round(time.monotonic() - t0, 2)})
+                _el = round(time.monotonic() - t0, 2)
+                trace.append({"step": step, "tool": fn_name, "args": args, "result": tool_out, "elapsed_s": _el})
+                record_tool_exchange({"id": tc_id, "function": {"name": fn_name, "arguments": args}}, tool_out, f"internal_t05/{step}/{tc_id}", elapsed_seconds=_el)
                 messages.append({"role": "tool", "tool_call_id": tc_id, "name": fn_name, "content": json.dumps(tool_out, ensure_ascii=False)})
                 break
 
@@ -467,7 +470,9 @@ def run_autonomous_edit(
                     }
                 except Exception as exc:
                     tool_out = {"status": "error", "error": str(exc)}
-                trace.append({"step": step, "tool": fn_name, "args": args, "result": tool_out, "elapsed_s": round(time.monotonic() - t0, 2)})
+                _el = round(time.monotonic() - t0, 2)
+                trace.append({"step": step, "tool": fn_name, "args": args, "result": tool_out, "elapsed_s": _el})
+                record_tool_exchange({"id": tc_id, "function": {"name": fn_name, "arguments": args}}, tool_out, f"internal_t05/{step}/{tc_id}", elapsed_seconds=_el)
                 messages.append({"role": "tool", "tool_call_id": tc_id, "name": fn_name, "content": json.dumps(tool_out, ensure_ascii=False)})
 
             elif fn_name == "edit_ego":
@@ -517,7 +522,9 @@ def run_autonomous_edit(
                         "error": (res.get("error") or {}).get("message", str(res)),
                         "hint": "若因与前景/邻道背景车碰撞失败，可检查 remaining deletable=true 车辆并先 delete_vehicles 清障。",
                     }
-                trace.append({"step": step, "tool": fn_name, "args": args, "result": tool_out, "elapsed_s": round(time.monotonic() - t0, 2)})
+                _el = round(time.monotonic() - t0, 2)
+                trace.append({"step": step, "tool": fn_name, "args": args, "result": tool_out, "elapsed_s": _el})
+                record_tool_exchange({"id": tc_id, "function": {"name": fn_name, "arguments": args}}, tool_out, f"internal_t05/{step}/{tc_id}", elapsed_seconds=_el)
                 messages.append({"role": "tool", "tool_call_id": tc_id, "name": fn_name, "content": json.dumps(tool_out, ensure_ascii=False)})
 
             elif fn_name == "add_attack_vehicle":
@@ -594,7 +601,9 @@ def run_autonomous_edit(
                             "stop_reason": inner.get("stop_reason"),
                             "reason": err_msg,
                         }
-                trace.append({"step": step, "tool": fn_name, "args": args, "result": tool_out, "elapsed_s": round(time.monotonic() - t0, 2)})
+                _el = round(time.monotonic() - t0, 2)
+                trace.append({"step": step, "tool": fn_name, "args": args, "result": tool_out, "elapsed_s": _el})
+                record_tool_exchange({"id": tc_id, "function": {"name": fn_name, "arguments": args}}, tool_out, f"internal_t05/{step}/{tc_id}", elapsed_seconds=_el)
                 messages.append({"role": "tool", "tool_call_id": tc_id, "name": fn_name, "content": json.dumps(tool_out, ensure_ascii=False)})
 
             elif fn_name == "verify_attack":
@@ -610,7 +619,9 @@ def run_autonomous_edit(
                         current_ego_ref = v_out["ego_sim_frames_path"]
                         ego_ref_stale = False
                     tool_out = v_out
-                trace.append({"step": step, "tool": fn_name, "args": args, "result": tool_out, "elapsed_s": round(time.monotonic() - t0, 2)})
+                _el = round(time.monotonic() - t0, 2)
+                trace.append({"step": step, "tool": fn_name, "args": args, "result": tool_out, "elapsed_s": _el})
+                record_tool_exchange({"id": tc_id, "function": {"name": fn_name, "arguments": args}}, tool_out, f"internal_t05/{step}/{tc_id}", elapsed_seconds=_el)
                 messages.append({"role": "tool", "tool_call_id": tc_id, "name": fn_name, "content": json.dumps(tool_out, ensure_ascii=False)})
 
         if finished:

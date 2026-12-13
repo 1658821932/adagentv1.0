@@ -33,9 +33,16 @@ def trace():
 class Sanitizer:
     def __init__(self, root, secrets=()):
         self.root = Path(root)
-        env_secrets = [value for name, value in os.environ.items()
-                       if any(part in name.upper() for part in
-                              ("API_KEY", "ACCESS_TOKEN", "SECRET", "PASSWORD")) and value]
+        env_secrets = []
+        for name, value in os.environ.items():
+            upper = name.upper()
+            if not value or upper.endswith(("_INDEX", "_ENV", "_PATH", "_FILE", "_MODE", "_DIR", "_COUNT", "_TIMEOUT")):
+                continue
+            if not any(part in upper for part in ("API_KEY", "ACCESS_TOKEN", "SECRET", "PASSWORD", "SECURITY_TOKEN")):
+                continue
+            env_secrets.append(value)
+            if "API_KEY" in upper and "," in value:
+                env_secrets.extend(part.strip() for part in value.split(",") if part.strip())
         self.secrets = sorted(set(str(s) for s in (*env_secrets, *secrets) if s), key=len, reverse=True)
 
     def text(self, value):

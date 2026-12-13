@@ -316,3 +316,6 @@ class DataManager(BaseManager):
             self._video_visualizer.generate_video()
         if self._data_saver is not None:
             self._data_saver.save_scene_data(data_infos[0]['scene_token'], self.original_frame_data)
+        self.episode_data = {}
+        self.episode_data_processed = {}
+        self.seq_index = []

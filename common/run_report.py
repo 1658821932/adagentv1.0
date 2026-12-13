@@ -15,6 +15,7 @@ EDIT_TOOLS = {
     'construct_attack_candidates', 'construct_trajectory', 'construct_defense_candidates',
     'edit_trajectory_points', 'edit_speed_profile', 'edit_route', 'edit_motion',
     'repair_candidate', 'optimize_defense_candidate', 'edit_trajectory',
+    'delete_vehicles', 'edit_ego', 'add_attack_vehicle', 'verify_attack',
 }
 
 
@@ -134,12 +135,15 @@ def summarize(root):
              '| 模块 | 工具总秒数 | API秒数 | API次数 | 重试/纠错 | API错误 | 未完成请求 | 编辑尝试 |',
              '|---|---:|---:|---:|---:|---:|---:|---:|']
     for row in stages.values():
-        lines.append(f"| {row['stage']} | {row['tool_wall_seconds']} | {row['api_seconds']} | {row['api_calls']} | {row['retry_requests']} | {row['api_errors']} | {row['api_incomplete']} | {row['edit_attempts']} |")
-    lines += ['', '| 模块 | 最大输入 Token | 最大输入文本字符数 | 最大图片数 | 最大工具定义字节数 | usage覆盖 |',
-              '|---|---:|---:|---:|---:|---:|']
-    for row in stages.values():
-        tokens = row['max_prompt_tokens'] if row['max_prompt_tokens'] is not None else '未返回'
-        lines.append(f"| {row['stage']} | {tokens} | {row['max_input_text_characters']} | {row['max_image_count']} | {row['max_tool_schema_bytes']} | {row['usage_available_calls']}/{row['api_calls']} |")
+        tool_sec = '—' if row['stage'] == 'main_agent' and row['tool_calls'] == 0 else row['tool_wall_seconds']
+        lines.append(f"| {row['stage']} | {tool_sec} | {row['api_seconds']} | {row['api_calls']} | {row['retry_requests']} | {row['api_errors']} | {row['api_incomplete']} | {row['edit_attempts']} |")
+    llm_rows = [row for row in stages.values() if row['api_calls'] > 0]
+    if llm_rows:
+        lines += ['', '| 模块 | 最大输入 Token | 最大输入文本字符数 | 最大图片数 | 最大工具定义字节数 | usage覆盖 |',
+                  '|---|---:|---:|---:|---:|---:|']
+        for row in llm_rows:
+            tokens = row['max_prompt_tokens'] if row['max_prompt_tokens'] is not None else '未返回'
+            lines.append(f"| {row['stage']} | {tokens} | {row['max_input_text_characters']} | {row['max_image_count']} | {row['max_tool_schema_bytes']} | {row['usage_available_calls']}/{row['api_calls']} |")
     lines += ['', 'API 时间包含在工具总时间中，不能相加；并发请求的累计 API 时间可能超过运行总耗时。',
               '未返回 usage 的请求不估算 Token。编辑尝试包含预览、被拒绝及参数校验失败的调用。',
               '请求上下文见 api_requests/；图片见 assets/；子工具输入输出见 tool_events/；内部阶段计时见 operations/；提示词和配置快照见 snapshot/。']

@@ -26,3 +26,12 @@ def test_llm_client_read_timeout_follows_profile_timeout(monkeypatch):
     assert c.api_key == "k3"
     assert c.no_output_timeout == float(c.timeout)
     assert c.client.timeout.read == float(c.timeout)
+
+
+def test_sanitizer_ignores_key_index_and_redacts_split_keys(tmp_path, monkeypatch):
+    from common.llm_audit import Sanitizer
+    monkeypatch.setenv("ADAGENT_API_KEY_INDEX", "1")
+    monkeypatch.setenv("MINIMAX_M4_API_KEY", "secret-key-a,secret-key-b")
+    san = Sanitizer(tmp_path)
+    out = san.text("http://127.0.0.1/v1 used secret-key-b")
+    assert out == "http://127.0.0.1/v1 used [REDACTED]"

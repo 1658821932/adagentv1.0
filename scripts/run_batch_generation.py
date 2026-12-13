@@ -225,7 +225,8 @@ def _run_single_scene(
         env["ADAGENT_VAD_BASELINE_CACHE_DIR"] = str((exp_dir / "base_sim_cache").resolve())
 
     prompt = _build_task_prompt(simulation, token, round_idx, prev_bucket, pdm_threshold)
-    cmd = [python_bin, "-m", "agent.main", "--completion-target", "closed_loop", "--", prompt]
+    env["PYTHONUNBUFFERED"] = "1"
+    cmd = [python_bin, "-u", "-m", "agent.main", "--completion-target", "closed_loop", "--", prompt]
     t0 = time.monotonic()
     timed_out = False
     with subprocess.Popen(cmd, cwd=str(PROJECT_ROOT), env=env) as proc:

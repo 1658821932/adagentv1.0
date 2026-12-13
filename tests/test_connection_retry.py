@@ -1,7 +1,7 @@
 """Main-model transport retries are bounded, observable and never replay partial streams."""
 import pytest
 from openai import APIConnectionError
-from agent.connection_retry import call_with_connection_retries
+from agent.connection_retry import RETRY_DELAYS_SECONDS, call_with_connection_retries
 from common.llm_audit import trace
 
 
@@ -23,8 +23,8 @@ def test_three_retries_use_backoff_and_audit_attempt_numbers():
     assert call_with_connection_retries(operation, sleep=sleeps.append,
         notify=lambda attempt, delay, error: notices.append((attempt, delay))) == 'ok'
     assert calls == [1, 2, 3, 4]
-    assert sleeps == [1.0, 2.0, 4.0]
-    assert notices == [(1, 1.0), (2, 2.0), (3, 4.0)]
+    assert sleeps == list(RETRY_DELAYS_SECONDS[:3])
+    assert notices == [(i + 1, d) for i, d in enumerate(RETRY_DELAYS_SECONDS[:3])]
 
 
 def test_fourth_connection_failure_is_not_retried_again():
@@ -37,8 +37,8 @@ def test_fourth_connection_failure_is_not_retried_again():
 
     with pytest.raises(APIConnectionError):
         call_with_connection_retries(operation, sleep=sleeps.append)
-    assert len(calls) == 4
-    assert sleeps == [1.0, 2.0, 4.0]
+    assert len(calls) == len(RETRY_DELAYS_SECONDS) + 1
+    assert sleeps == list(RETRY_DELAYS_SECONDS)
 
 
 def test_non_connection_error_fails_immediately():
