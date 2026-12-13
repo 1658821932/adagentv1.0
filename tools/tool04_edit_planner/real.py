@@ -143,6 +143,23 @@ def run(input_data: dict) -> dict:
         "static_non_deletable_count": max(0, n_nearby - len(deletable_nearby)),
         "deletable_nearby_vehicles_t0": deletable_nearby,
     }
+    from memory.scene_memory import SceneMemory, extract_ego_facts_from_frames, is_scene_memory_enabled
+    if is_scene_memory_enabled():
+        _sm = SceneMemory()
+        _ego_facts = extract_ego_facts_from_frames(frames_path)
+        if base_ego_v0 is not None and "ego_v0_mps" not in _ego_facts:
+            _ego_facts["ego_v0_mps"] = round(float(base_ego_v0), 2)
+        _scene_facts = {
+            **_ego_facts,
+            "map_location": getattr(ref, "map_location", None) or (ref.model_dump().get("map_location") if hasattr(ref, "model_dump") else None),
+            "nearby_vehicles_t0": n_nearby,
+            "deletable_nearby_count": len(deletable_nearby),
+            "static_non_deletable_count": max(0, n_nearby - len(deletable_nearby)),
+        }
+        _sm.record_scene_facts(base_token=ref.scene_token, scene_facts=_scene_facts)
+        _sm_note = _sm.lookup_for_selection(ref.scene_token)
+        if _sm_note and _sm_note.get("recent_history"):
+            static_summary["scene_memory"] = _sm_note
     evidence_dict = {
         "source_bev_image": str(source_bev),
         "retrieved_bev_image": rendered["bev_image"],

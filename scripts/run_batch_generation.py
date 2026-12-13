@@ -4,7 +4,7 @@
 Strategy:
   - Configurable failure threshold: --pdm-threshold (default 0.5, via ADAGENT_PDM_FAILURE_THRESHOLD)
   - Round 1: run every source failure token once (Tool 05 hard-capped at --tool05-timeout, default 900s = 15 min)
-      * Class 1 (class_1_success): Tool 06 PDM < threshold & (first_violation_step is None or >= 6) -> kept & base scene recorded in exclusion pool
+      * Class 1 (class_1_success): Tool 06 passes closed-loop audit -> kept & base scene recorded in exclusion pool
       * Class 2 (class_2_retry_speed): Tool 06 ran, but PDM >= threshold (or violation too early < 6) -> retry queue (priority 1)
       * Class 3 (class_3_no_result): No Tool 06 score (Tool 05 timed out > 15m / unable_to_complete / error) -> retry queue (priority 2)
   - Round 2: process Class 2 FIRST, then Class 3, sharing the same used_base_scenes.json exclusion pool.
@@ -174,13 +174,17 @@ def round2_queue(state: dict[str, Any], tokens: list[str]) -> list[tuple[str, st
     return api_retry + pdm_eq_one + rest_unresolved + rest_sub_one
 
 
-def _latest_new_run_dir(logs_root: Path, before_dirs: set[str]) -> Path | None:
-    if not logs_root.is_dir():
-        return None
-    candidates = [p for p in logs_root.iterdir() if p.is_dir() and p.name not in before_dirs]
-    if not candidates:
-        return None
-    return max(candidates, key=lambda p: p.stat().st_mtime)
+def _run_dir_for_process(logs_root: Path, before_dirs: set[str], pid: int) -> Path | None:
+    matches = []
+    for metadata_path in logs_root.glob("run_*/run.json"):
+        if metadata_path.parent.name in before_dirs:
+            continue
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        if metadata.get("owner_pid") == pid:
+            matches.append(metadata_path.parent)
+    if len(matches) > 1:
+        raise RuntimeError(f"Multiple new Agent runs recorded for process {pid}")
+    return matches[0] if matches else None
 
 
 def _build_task_prompt(simulation: str, token: str, round_idx: int, prev_bucket: str | None, pdm_threshold: float) -> str:
@@ -221,18 +225,19 @@ def _run_single_scene(
         env["ADAGENT_VAD_BASELINE_CACHE_DIR"] = str((exp_dir / "base_sim_cache").resolve())
 
     prompt = _build_task_prompt(simulation, token, round_idx, prev_bucket, pdm_threshold)
-    cmd = [python_bin, "-m", "agent.main", prompt]
+    cmd = [python_bin, "-m", "agent.main", "--completion-target", "closed_loop", "--", prompt]
     t0 = time.monotonic()
     timed_out = False
-    returncode = None
-    try:
-        proc = subprocess.run(cmd, cwd=str(PROJECT_ROOT), env=env, timeout=run_timeout_s)
-        returncode = proc.returncode
-    except subprocess.TimeoutExpired:
-        timed_out = True
+    with subprocess.Popen(cmd, cwd=str(PROJECT_ROOT), env=env) as proc:
+        try:
+            returncode = proc.wait(timeout=run_timeout_s)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            proc.kill()
+            returncode = proc.wait()
     elapsed_s = round(time.monotonic() - t0, 1)
 
-    run_dir = _latest_new_run_dir(logs_root, before)
+    run_dir = _run_dir_for_process(logs_root, before, proc.pid)
     if run_dir is not None:
         verdict = classify_run_result(run_dir, pdm_threshold=pdm_threshold)
     else:
@@ -245,9 +250,18 @@ def _run_single_scene(
             "threshold": pdm_threshold,
             "reason": "run_timeout_no_dir" if timed_out else "no_run_dir",
         }
-    if timed_out and verdict["bucket"] != "class_1_success":
-        verdict["bucket"] = "class_3_no_result"
-        verdict["reason"] = f"outer_run_timeout>{run_timeout_s}s ({verdict['reason']})"
+    state = {}
+    if run_dir is not None and (run_dir / "final_state.json").is_file():
+        state = json.loads((run_dir / "final_state.json").read_text(encoding="utf-8"))
+    if timed_out or returncode != 0 or (verdict["bucket"] == "class_1_success" and state.get("status") != "finished"):
+        if timed_out:
+            failure = f"outer_run_timeout>{run_timeout_s}s"
+        elif returncode != 0:
+            failure = f"agent_exit_{returncode}"
+        else:
+            failure = f"agent_final_status={state.get('status')}"
+        detail = state.get("error") or verdict["reason"]
+        verdict.update(bucket="class_3_no_result", reason=f"{failure}: {detail}")
 
     # Ensure actually-used base scene is recorded if Class 1 succeeded
     if verdict["bucket"] == "class_1_success" and verdict.get("base_scene_token"):
@@ -308,7 +322,9 @@ def main() -> int:
     exp_dir.mkdir(parents=True, exist_ok=True)
     pool_file = exp_dir / "used_base_scenes.json"
     state_path = exp_dir / "batch_state.json"
-    logs_root = PROJECT_ROOT / "logs"
+    from agent.config import AgentConfig
+
+    logs_root = AgentConfig.load().logs_root
 
     state = _load_state(
         state_path,

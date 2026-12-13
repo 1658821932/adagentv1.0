@@ -253,7 +253,7 @@ def test_exclude_scene_tokens_merges_explicit_env_and_single_run_failures(monkey
     ]
 
 
-def test_scene_pool_only_extracts_completed_tool05_base_scene(tmp_path):
+def test_scene_pool_rejects_edits_without_a_passing_rollout(tmp_path):
     from common.scene_pool import extract_succeeded_base_scene_token
 
     # Case 1: Tool 04 unsuitable, no Tool 05 -> None (never added to batch pool)
@@ -275,7 +275,7 @@ def test_scene_pool_only_extracts_completed_tool05_base_scene(tmp_path):
     }))
     assert extract_succeeded_base_scene_token(r2) is None
 
-    # Case 3: Tool 05 completed -> returns base scene token
+    # Case 3: Tool 05 completed without a verified rollout -> None
     r3 = tmp_path / "run_t05_ok"
     (r3 / "tools" / "step_01_attack_vehicle_editor").mkdir(parents=True)
     (r3 / "tools" / "step_01_attack_vehicle_editor" / "input.json").write_text(json.dumps({
@@ -284,40 +284,42 @@ def test_scene_pool_only_extracts_completed_tool05_base_scene(tmp_path):
     (r3 / "tools" / "step_01_attack_vehicle_editor" / "output.json").write_text(json.dumps({
         "status": "success", "result": {"status": "completed", "scene_id": "2021.09-tok_success"},
     }))
-    assert extract_succeeded_base_scene_token(r3) == "tok_success"
+    assert extract_succeeded_base_scene_token(r3) is None
 
 
-def test_scene_pool_rejects_high_pdm_tool06_runs(tmp_path):
+def _write_scene_pool_rollout(run_dir, base_token, *, score, step, rollout_step=2):
+    tools = run_dir / "tools"
+    source = tools / "step_00_failure_analyzer"
+    edit = tools / "step_01_attack_vehicle_editor"
+    rollout = tools / f"step_{rollout_step:02d}_policy_runner"
+    for directory in (source, edit, rollout):
+        directory.mkdir(parents=True, exist_ok=True)
+    (source / "output.json").write_text(json.dumps({
+        "status": "success", "result": {"failure": {"outcome": "collision"}},
+    }))
+    (edit / "output.json").write_text(json.dumps({
+        "status": "success", "tool": "attack_vehicle_editor",
+        "result": {"status": "completed", "scene_token": base_token},
+    }))
+    (rollout / "input.json").write_text(json.dumps({"attack_result": str(edit / "output.json")}))
+    (rollout / "output.json").write_text(json.dumps({
+        "status": "success",
+        "result": {
+            "pdm_subscores": {"score": score, "first_violation_step": step, "no_at_fault_collisions": 0},
+            "rlft_data_report": {"status": "ready", "eligible_scene_count": 1},
+        },
+    }))
+
+
+def test_scene_pool_rejects_high_pdm_and_early_tool06_runs(tmp_path):
     from common.scene_pool import extract_succeeded_base_scene_token
 
-    # Tool 05 completed, but Tool 06 returned PDM=0.85 (>=0.5) -> not a failure scene, do not record
-    r_high = tmp_path / "run_t06_high_pdm"
-    (r_high / "tools" / "step_01_attack_vehicle_editor").mkdir(parents=True)
-    (r_high / "tools" / "step_01_attack_vehicle_editor" / "input.json").write_text(json.dumps({
-        "scene_ref": {"scene_token": "tok_high_pdm"},
-    }))
-    (r_high / "tools" / "step_01_attack_vehicle_editor" / "output.json").write_text(json.dumps({
-        "status": "success", "result": {"status": "completed"},
-    }))
-    (r_high / "tools" / "step_02_policy_runner").mkdir(parents=True)
-    (r_high / "tools" / "step_02_policy_runner" / "output.json").write_text(json.dumps({
-        "status": "success", "result": {"pdm_subscores": {"score": 0.85}},
-    }))
-    assert extract_succeeded_base_scene_token(r_high) is None
-
-    # Tool 06 returned PDM=0.0 but first_violation_step=4 (<6, t=2.0s too early) -> reject
-    (r_high / "tools" / "step_03_policy_runner").mkdir(parents=True)
-    (r_high / "tools" / "step_03_policy_runner" / "output.json").write_text(json.dumps({
-        "status": "success", "result": {"pdm_subscores": {"score": 0.0, "first_violation_step": 4.0}},
-    }))
-    assert extract_succeeded_base_scene_token(r_high) is None
-
-    # Tool 06 returned PDM=0.0 with first_violation_step=8 (>=6, t=4.0s valid window) -> record base token
-    (r_high / "tools" / "step_04_policy_runner").mkdir(parents=True)
-    (r_high / "tools" / "step_04_policy_runner" / "output.json").write_text(json.dumps({
-        "status": "success", "result": {"pdm_subscores": {"score": 0.0, "first_violation_step": 8.0}},
-    }))
-    assert extract_succeeded_base_scene_token(r_high) == "tok_high_pdm"
+    _write_scene_pool_rollout(tmp_path, "base", score=0.85, step=8)
+    assert extract_succeeded_base_scene_token(tmp_path) is None
+    _write_scene_pool_rollout(tmp_path, "base", score=0.0, step=4, rollout_step=3)
+    assert extract_succeeded_base_scene_token(tmp_path) is None
+    _write_scene_pool_rollout(tmp_path, "base", score=0.0, step=8, rollout_step=4)
+    assert extract_succeeded_base_scene_token(tmp_path) == "base"
 
 
 def test_record_run_if_configured_only_records_actually_used(tmp_path, monkeypatch):
@@ -326,34 +328,12 @@ def test_record_run_if_configured_only_records_actually_used(tmp_path, monkeypat
     pool_file = tmp_path / "used_base_scenes.json"
     monkeypatch.setenv(EXCLUDE_ENV_VAR, str(pool_file))
 
-    # 1. Run where Tool 06 did NOT trigger failure (PDM=0.9) -> must NOT be recorded
-    r_unused = tmp_path / "run_unused"
-    (r_unused / "tools" / "step_01_attack_vehicle_editor").mkdir(parents=True)
-    (r_unused / "tools" / "step_01_attack_vehicle_editor" / "input.json").write_text(json.dumps({
-        "scene_ref": {"scene_token": "tok_unused_scene"},
-    }))
-    (r_unused / "tools" / "step_01_attack_vehicle_editor" / "output.json").write_text(json.dumps({
-        "status": "success", "result": {"status": "completed"},
-    }))
-    (r_unused / "tools" / "step_02_policy_runner").mkdir(parents=True)
-    (r_unused / "tools" / "step_02_policy_runner" / "output.json").write_text(json.dumps({
-        "status": "success", "result": {"pdm_subscores": {"score": 0.9}},
-    }))
-    assert record_run_if_configured(r_unused, run_id="run_unused") is None
+    unused = tmp_path / "unused"
+    _write_scene_pool_rollout(unused, "unused_base", score=0.9, step=8)
+    assert record_run_if_configured(unused, run_id="unused") is None
     assert load_excluded_scene_tokens(pool_file) == []
 
-    # 2. Run where Tool 06 verified failure (PDM=0.0, step=8) -> recorded into pool
-    r_used = tmp_path / "run_used"
-    (r_used / "tools" / "step_01_attack_vehicle_editor").mkdir(parents=True)
-    (r_used / "tools" / "step_01_attack_vehicle_editor" / "input.json").write_text(json.dumps({
-        "scene_ref": {"scene_token": "tok_actually_used"},
-    }))
-    (r_used / "tools" / "step_01_attack_vehicle_editor" / "output.json").write_text(json.dumps({
-        "status": "success", "result": {"status": "completed"},
-    }))
-    (r_used / "tools" / "step_02_policy_runner").mkdir(parents=True)
-    (r_used / "tools" / "step_02_policy_runner" / "output.json").write_text(json.dumps({
-        "status": "success", "result": {"pdm_subscores": {"score": 0.0, "first_violation_step": 8}},
-    }))
-    assert record_run_if_configured(r_used, run_id="run_used") == "tok_actually_used"
-    assert load_excluded_scene_tokens(pool_file) == ["tok_actually_used"]
+    used = tmp_path / "used"
+    _write_scene_pool_rollout(used, "used_base", score=0.0, step=8)
+    assert record_run_if_configured(used, run_id="used") == "used_base"
+    assert load_excluded_scene_tokens(pool_file) == ["used_base"]

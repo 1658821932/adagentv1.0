@@ -13,6 +13,7 @@ class VideoSearchResult:
     source_file: str | None = None
     source_segment: dict[str, float] | None = None
     scene_ref: dict[str, Any] | None = None
+    top_candidates: list[dict[str, Any]] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

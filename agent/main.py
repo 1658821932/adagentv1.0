@@ -8,16 +8,15 @@ Agent loop:
 Task -> LLM decision -> Tool execution -> State update -> Next decision
 """
 
-import sys
 from typing import Any, Dict, Optional
 
 from mcp_servers.runtime import trace_context
 from agent import prewarm
+from agent.completion import TARGETS, completion_reasons, require_target
 from agent.config import AgentConfig
 from agent.executor import ToolExecutor
 from agent.logger import RunLogger
 import json
-import shutil
 from pathlib import Path
 from agent.context import extract_step_images, format_tool_result
 from agent.orchestrator import Orchestrator
@@ -48,7 +47,7 @@ class Agent:
         self,
         task: str,
         max_steps: Optional[int] = None,
-        *, resume_from: Optional[str] = None,
+        *, resume_from: Optional[str] = None, completion_target: str | None = None,
     ) -> Dict[str, Any]:
         """Execute until completion, explicit stop, or the global step limit."""
 
@@ -67,9 +66,12 @@ class Agent:
         pending = None
         lineage = None
         if resume_from is not None:
-            self.state, lineage, pending = recover(self.config.logs_root, resume_from, task)
+            self.state, lineage, pending = recover(
+                self.config.logs_root, resume_from, task, completion_target=completion_target
+            )
         else:
-            self.state = AgentState(task)
+            self.state = AgentState(task, completion_target=require_target(completion_target))
+        target = self.state.completion_target
         # Validate the parent before starting any background preparation.
         prewarm.start()
         first_step = self.state.current_step + 1 if resume_from else 0
@@ -82,6 +84,7 @@ class Agent:
             llm_reasoning_effort=effective_reasoning_effort(getattr(self.orchestrator.llm_client, 'request_profile', {})),
             logs_root=self.config.logs_root,
             lineage=lineage,
+            completion_target=target,
         )
 
         self.state.execution_scope = self.state.execution_scope or self.logger.run_id
@@ -89,19 +92,13 @@ class Agent:
         self.logger._write_json(self.logger.run_dir/'initial_state.json', self.state.to_dict())
         self.logger.save_state(self.state.to_dict())
 
-        session_file = self.logger.run_dir / "session.jsonl"
+        self.session = SessionManager(self.logger.run_dir / "session.jsonl")
         if resume_from is not None:
-            parent_session = Path(resume_from) / "session.jsonl"
-            if parent_session.is_file():
-                shutil.copy2(parent_session, session_file)
-        self.session = SessionManager(session_file)
-        if not self.session.entries:
-            self.session.append_user(task)
-            if resume_from is not None and self.state.history:
-                self.session.append_user(
-                    "Resumed from an earlier run without session.jsonl. Prior state summary:\n"
-                    + json.dumps(self.state.to_orchestrator_dict(), ensure_ascii=False)
-                )
+            self.session.append_user(
+                "Prior conversation checkpoint:\n"
+                + json.dumps(self.state.to_orchestrator_dict(), ensure_ascii=False)
+            )
+        self.session.append_user(task)
         # 将模型流式输出接到当前运行的日志，供控制台实时展示思考过程
         try:
             self.orchestrator.llm_client.on_delta = self.logger.thinking_delta
@@ -160,6 +157,7 @@ class Agent:
                             decision, assistant_msg, call_id = self.orchestrator.decide_turn(
                                 self.session,
                                 step=step,
+                                completion_target=target,
                             )
                     finally:
                         self.logger.close_thinking()
@@ -199,43 +197,40 @@ class Agent:
                         )
                         self.logger.save_state(self.state.to_dict())
                         continue
-                    try:
-                        from common.scene_pool import audit_run_for_finish
-                        audit = audit_run_for_finish(self.logger.run_dir)
-                    except Exception:
-                        audit = {"passed": True, "reasons": [], "info": {}}
-                    if not audit.get("passed"):
-                        reasons_str = "; ".join(audit.get("reasons") or ["failed quality gate"])
-                        err_msg = (
-                            f"FINISH_REJECTED: Current rollout does not pass mandatory fidelity gates: {reasons_str}. "
-                            "Do NOT finish yet — self-correct (adjust ego speed/zone, remove/reposition attack vehicle, or switch base scene) "
-                            "to match the exact source failure type with first_violation_step >= 6 and solvable=true, or call stop if infeasible."
-                        )
-                        print(f"[FINISH GATE REJECTED] {reasons_str}")
+                    reasons = completion_reasons(target, self.state, self.logger.run_dir)
+                    if reasons:
+                        err_msg = f"FINISH_REJECTED ({target}): {'; '.join(reasons)}"
+                        print(err_msg)
                         self.state.error = err_msg
                         self.session.append_tool_result(
                             tool_call_id=call_id or f"call_step_{step:02d}",
                             tool_name="finish",
-                            content=json.dumps({"status": "error", "message": err_msg, "audit": audit}, ensure_ascii=False),
+                            content=json.dumps({"status": "error", "message": err_msg, "reasons": reasons}, ensure_ascii=False),
                             is_error=True,
                             step=step,
                         )
                         self.logger.save_state(self.state.to_dict())
                         continue
-                    self.state.mark_finished()
-                    final_state = self.state.to_dict()
-                    self.logger.finalize(final_state)
-                    try:
+                    if target == "closed_loop":
                         from common.scene_pool import record_run_if_configured
+
                         recorded = record_run_if_configured(self.logger.run_dir, run_id=self.logger.run_id)
                         if recorded:
                             print(f"Recorded used base scene token to exclusion pool: {recorded}")
-                    except Exception as exc:
-                        print(f"Warning: failed to record used base scene token: {exc}")
+                        from memory.hooks import record_run_to_memory
+
+                        record_run_to_memory(self.logger.run_dir, llm_client=self.orchestrator.llm_client)
+                    self.state.mark_finished()
+                    final_state = self.state.to_dict()
+                    self.logger.finalize(final_state)
                     print("Agent finished.")
                     return final_state
 
                 if decision.get("action") == "stop":
+                    if target == "closed_loop":
+                        from memory.hooks import record_run_to_memory
+
+                        record_run_to_memory(self.logger.run_dir, llm_client=self.orchestrator.llm_client)
                     self.state.mark_error(decision["reason"])
                     final_state = self.state.to_dict()
                     self.logger.finalize(final_state)
@@ -320,17 +315,14 @@ class Agent:
 
                 step_images = extract_step_images(tool_name, result)
                 formatted_result = format_tool_result(tool_name, result, result_ref=result_ref)
-                if tool_name == "policy_runner" and isinstance(result, dict) and result.get("status") == "success" and not arguments.get("base_scene_ref"):
-                    try:
-                        from common.scene_pool import audit_run_for_finish
-                        _aud = audit_run_for_finish(self.logger.run_dir)
-                        if _aud.get("passed"):
-                            formatted_result += "\n[FIDELITY_GATE_AUDIT] PASSED (mode_match=True, vs>=6, solvable=True, speed_ok=True). You may call finish now."
-                        else:
-                            _rs = "; ".join(_aud.get("reasons") or ["failed fidelity gate"])
-                            formatted_result += f"\n[FIDELITY_GATE_AUDIT] NOT_PASSED: {_rs}. Do NOT call finish yet; self-correct to satisfy all gates."
-                    except Exception:
-                        pass
+                if target == "closed_loop" and tool_name == "policy_runner" and result.get("status") == "success" and not arguments.get("base_scene_ref"):
+                    from common.scene_pool import audit_run_for_finish
+                    audit = audit_run_for_finish(self.logger.run_dir, policy_result_ref=result_ref)
+                    if audit["passed"]:
+                        formatted_result += "\n[FIDELITY_GATE_AUDIT] PASSED (mode_match=True, vs>=6, solvable=True, speed_ok=True). You may call finish now."
+                    else:
+                        reasons = "; ".join(audit["reasons"])
+                        formatted_result += f"\n[FIDELITY_GATE_AUDIT] NOT_PASSED: {reasons}. Do NOT call finish yet; self-correct to satisfy all gates."
                 self.session.append_tool_result(
                     tool_call_id=call_id or f"call_step_{step:02d}",
                     tool_name=tool_name,
@@ -340,6 +332,17 @@ class Agent:
                     images=step_images,
                     step=step,
                 )
+                if tool_name == "scene_instance_generator" and isinstance(result, dict) and result.get("status") == "success":
+                    _t02_res = result.get("result") or {}
+                    _fd = (_t02_res.get("failure_context") or {}).get("failure_driver")
+                    if _fd:
+                        from memory.hooks import build_tool02_query_text
+                        from memory.strategy_memory import StrategyMemory, is_strategy_memory_enabled
+                        if is_strategy_memory_enabled():
+                            _qtext = build_tool02_query_text(_t02_res)
+                            _hint = StrategyMemory().retrieve_hint(str(_fd), query_text=_qtext)
+                            if _hint:
+                                self.session.append_user(_hint)
                 self.state.add_tool_result(tool_name, result, result_ref=result_ref)
                 self.logger.save_state(self.state.to_dict())
                 if orphaned:
@@ -369,16 +372,13 @@ if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description='Run a task, optionally continuing an existing conversation.')
     parser.add_argument('--resume-from', help='Parent run ID under the configured logs directory')
-    parser.add_argument('task', nargs='*')
+    parser.add_argument("--completion-target", choices=TARGETS)
+    parser.add_argument("task", nargs="+")
     args = parser.parse_args()
-    agent = Agent()
-
-    if args.task:
-        task = " ".join(args.task)
-    else:
-        task = "根据自动驾驶失败案例分析原因，并设计一个新的测试场景。"
-
-    result = agent.run(task, resume_from=args.resume_from)
+    if args.resume_from is None and args.completion_target is None:
+        parser.error("a new run requires --completion-target")
+    task = " ".join(args.task)
+    result = Agent().run(task, resume_from=args.resume_from, completion_target=args.completion_target)
 
     print("\nFinal State:")
     print(result)

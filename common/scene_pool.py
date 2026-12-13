@@ -1,12 +1,8 @@
-"""Batch-scoped base-scene exclusion pool for Tool 03 (video_retriever).
-
-Only base scenes that produced a verified successful edit (Tool 05 completed) are
-recorded into a batch exclusion file; Tool 04 unsuitable verdicts or Tool 05 failures
-remain scoped to the single run via adapter/client.py.
-"""
+"""Audit edited policy rollouts and exclude verified base scenes from batch retrieval."""
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 from typing import Any
@@ -147,26 +143,24 @@ def _extract_pdm_metrics(res: dict) -> dict:
 
 
 
-def _read_source_failure_info(tools_dir: Path) -> tuple[str, float | None]:
-    """Return (source_outcome, source_ego_v0) from Tool 01 failure_analyzer output."""
-    for t01_dir in sorted(tools_dir.glob("step_*_failure_analyzer")):
-        out_p = t01_dir / "output.json"
-        if not out_p.is_file():
+def _read_source_failure_info(outputs: list[Path], *, before: Path) -> tuple[str, float | None]:
+    """Read the latest successful source analysis preceding this evaluation."""
+    for path in outputs:
+        if _step_number(path.parent) >= _step_number(before):
             continue
-        try:
-            res = (json.loads(out_p.read_text(encoding="utf-8")).get("result") or {})
-            f = res.get("failure") or {}
-            outcome = str(f.get("outcome") or f.get("violation_type") or "").strip().lower()
-            v0 = ((res.get("kinematics") or {}).get("ego") or {}).get("speed_start_mps")
-            return outcome, (float(v0) if isinstance(v0, (int, float)) else None)
-        except Exception:
+        envelope = _read_step_object(path)
+        if envelope.get("status") != "success":
             continue
+        result = envelope["result"]
+        failure = result.get("failure") or {}
+        outcome = str(failure.get("outcome") or failure.get("violation_type") or "").strip().lower()
+        v0 = ((result.get("kinematics") or {}).get("ego") or {}).get("speed_start_mps")
+        return outcome, float(v0) if _finite_number(v0) else None
     return "", None
 
 
 def _read_sim_ego_v0(res: dict) -> float | None:
     """Compute simulated ego t=0 speed (m/s) from ego_sim_frames_path if available."""
-    import math
     sim_p = res.get("ego_sim_frames_path")
     if not sim_p:
         return None
@@ -187,6 +181,10 @@ def _read_sim_ego_v0(res: dict) -> float | None:
     return None
 
 
+def _finite_number(value: Any) -> bool:
+    return type(value) in (int, float) and math.isfinite(value)
+
+
 def audit_tool06_result(
     res: dict,
     *,
@@ -205,49 +203,48 @@ def audit_tool06_result(
     sim_v0 = _read_sim_ego_v0(res)
 
     failures: list[str] = []
-    if not isinstance(score, (int, float)):
-        failures.append("missing numeric PDM score")
+    if not _finite_number(score) or not 0 <= score <= 1:
+        failures.append("PDM score must be a finite number between 0 and 1")
     elif float(score) >= threshold:
         failures.append(f"PDM score {float(score):.4f} >= threshold {threshold}")
 
-    if not isinstance(fvs, (int, float)):
-        failures.append(f"first_violation_step is null/missing (no real safety violation; NC={nc}, DAC={dac})")
+    if not _finite_number(fvs) or int(fvs) != fvs:
+        failures.append(f"first_violation_step must be a finite integer (no real safety violation; NC={nc}, DAC={dac})")
     elif float(fvs) < min_violation_step:
         failures.append(f"early violation at step {float(fvs):.1f} < {min_violation_step} (must be >= {min_violation_step})")
 
     # Hard failure-mode fidelity check
     if "collision" in src_outcome:
-        if not (isinstance(nc, (int, float)) and float(nc) < 1.0):
+        if not (_finite_number(nc) and 0 <= nc < 1):
             failures.append(
                 f"failure-mode mismatch: source is collision (requires NC < 1.0), but rollout has NC={nc}, DAC={dac}"
             )
     elif any(w in src_outcome for w in ("road_departure", "offroad", "drivable", "departure")):
-        if not (isinstance(dac, (int, float)) and float(dac) < 1.0):
+        if not (_finite_number(dac) and 0 <= dac < 1):
             failures.append(
                 f"failure-mode mismatch: source is road_departure (requires DAC < 1.0), but rollout has NC={nc}, DAC={dac}"
             )
 
-    # Hard RLFT solvability & reward check
-    if isinstance(rep, dict) and rep:
-        if rep.get("status") != "ready" or int(rep.get("eligible_scene_count") or 0) < 1:
-            failures.append(
-                f"not RL-trainable/solvable: rlft_data_report.status={rep.get('status')} ({rep.get('reason')})"
-            )
-    elif not res.get("candidate_rewards_present"):
-        failures.append("missing 8192-vocab candidate rewards (not RL-ready)")
+    else:
+        failures.append(f"missing or unsupported source failure type: {src_outcome!r}")
 
-    # Speed regime sanity check (prevent wild 3x-5x speed distortion)
-    if src_v0 is not None and src_v0 >= 3.0 and sim_v0 is not None:
-        if sim_v0 < 0.4 * src_v0 or sim_v0 > 2.2 * src_v0:
+    eligible = rep.get("eligible_scene_count") if isinstance(rep, dict) else None
+    if not isinstance(rep, dict) or rep.get("status") != "ready" or type(eligible) is not int or eligible < 1:
+        failures.append("RLFT data report must be ready with at least one eligible scene")
+
+    if src_v0 is not None and src_v0 >= 3.0:
+        if not _finite_number(sim_v0):
+            failures.append("missing valid simulated ego speed for source speed comparison")
+        elif sim_v0 < 0.4 * src_v0 or sim_v0 > 2.2 * src_v0:
             failures.append(
                 f"speed distortion too large: source ego v0={src_v0:.2f} m/s vs rollout sim_v0={sim_v0:.2f} m/s (keep within 0.4x..2.2x)"
             )
 
     info = {
-        "pdm_score": float(score) if isinstance(score, (int, float)) else None,
+        "pdm_score": float(score) if _finite_number(score) else None,
         "nc": nc,
         "dac": dac,
-        "first_violation_step": float(fvs) if isinstance(fvs, (int, float)) else None,
+        "first_violation_step": float(fvs) if _finite_number(fvs) else None,
         "src_outcome": src_outcome,
         "src_v0": src_v0,
         "sim_v0": sim_v0,
@@ -256,115 +253,147 @@ def audit_tool06_result(
     return (len(failures) == 0), failures, info
 
 
+def _read_step_object(path: Path) -> dict[str, Any]:
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError(f"Expected a JSON object: {path}")
+    return value
+
+
+def _completed_edit_token(result: dict) -> str | None:
+    if result.get("status") != "completed":
+        return None
+    return normalize_scene_token(result.get("scene_token"))
+
+
+def _evaluated_edit(
+    edit_outputs: list[Path], inputs: dict, *, before: Path
+) -> tuple[str | None, Path | None]:
+    if inputs.get("batch_scenario_pkls"):
+        return None, None
+
+    ref = inputs.get("attack_result")
+    direct_ref = None
+    edit = None
+    if isinstance(ref, str):
+        from common.artifacts import load_tool_result
+
+        edit = load_tool_result(ref, "attack_vehicle_editor")
+        direct_ref = Path(ref).expanduser().resolve()
+    elif isinstance(ref, dict) and "result" in ref:
+        if ref.get("tool") != "attack_vehicle_editor" or ref.get("status") != "success":
+            raise ValueError("Expected a successful Tool 05 result envelope")
+        edit = ref["result"]
+    elif ref is not None:
+        edit = ref
+
+    if ref is not None:
+        if not isinstance(edit, dict):
+            raise ValueError("Expected a Tool 05 result object")
+        simulation = edit.get("simulation_input") or {}
+        for field in ("scenario_data_folder_path", "scenario_pkl_file_name"):
+            if inputs.get(field) and inputs[field] != simulation.get(field):
+                return None, None
+        if direct_ref is not None:
+            return _completed_edit_token(edit), direct_ref
+        folder, name = (simulation.get(k) for k in ("scenario_data_folder_path", "scenario_pkl_file_name"))
+    else:
+        folder, name = (inputs.get(k) for k in ("scenario_data_folder_path", "scenario_pkl_file_name"))
+    if not folder or not name:
+        return _completed_edit_token(edit) if edit is not None else None, None
+
+    scenario = (Path(folder) / name).resolve()
+    matches = []
+    for output in edit_outputs:
+        if _step_number(output.parent) >= _step_number(before):
+            continue
+        envelope = _read_step_object(output)
+        result = envelope.get("result")
+        if envelope.get("status") != "success" or not isinstance(result, dict):
+            continue
+        simulation = result.get("simulation_input") or {}
+        edit_folder = simulation.get("scenario_data_folder_path")
+        edit_name = simulation.get("scenario_pkl_file_name")
+        if edit_folder and edit_name and (Path(edit_folder) / edit_name).resolve() == scenario:
+            token = _completed_edit_token(result)
+            if token and (edit is None or result == edit):
+                matches.append((token, output))
+    tokens = {token for token, _ in matches}
+    token = next(iter(tokens)) if len(tokens) == 1 else None
+    if edit is not None:
+        token = _completed_edit_token(edit)
+    return token, matches[0][1] if len(matches) == 1 else None
+
+
+def _step_number(path: Path) -> int:
+    return int(path.name.split("_", 2)[1])
+
+
+def _tool_outputs(run_dir: Path, tool: str, inherited: list[dict]) -> list[Path]:
+    outputs = set((run_dir / "tools").glob(f"step_*_{tool}/output.json"))
+    outputs.update(Path(entry["result_ref"]) for entry in inherited
+                   if entry.get("tool") == tool and entry.get("result_ref"))
+    return sorted(outputs, key=lambda path: _step_number(path.parent), reverse=True)
+
+
 def audit_run_for_finish(
     run_dir: str | Path,
     *,
     pdm_threshold: float | None = None,
     min_violation_step: int = 6,
+    policy_result_ref: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Check whether a run has at least one Tool 06 rollout passing all hard quality gates."""
+    """Audit the specified rollout, or find a passing edited rollout in the run."""
     threshold = get_pdm_failure_threshold(pdm_threshold)
-    tools_dir = Path(run_dir) / "tools"
-    if not tools_dir.is_dir():
-        return {"passed": False, "reasons": ["no tool calls executed yet"], "info": {}}
-    src_outcome, src_v0 = _read_source_failure_info(tools_dir)
-    t06_dirs = sorted(tools_dir.glob("step_*_policy_runner"))
-    if not t06_dirs:
-        return {"passed": False, "reasons": ["policy_runner (tool06) has not been executed yet"], "info": {}}
+    run_dir = Path(run_dir)
+    initial = run_dir / "initial_state.json"
+    inherited = _read_step_object(initial).get("history", []) if initial.is_file() else []
+    source_outputs = _tool_outputs(run_dir, "failure_analyzer", inherited)
+    edit_outputs = _tool_outputs(run_dir, "attack_vehicle_editor", inherited)
+    outputs = ([Path(policy_result_ref)] if policy_result_ref is not None else
+               _tool_outputs(run_dir, "policy_runner", inherited))
     latest_reasons: list[str] = []
     latest_info: dict = {}
-    for t06_dir in reversed(t06_dirs):
-        out_p = t06_dir / "output.json"
-        if not out_p.is_file():
+    for output in outputs:
+        envelope = _read_step_object(output)
+        if envelope.get("status") != "success":
             continue
-        try:
-            out = json.loads(out_p.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        inputs = _read_step_object(output.with_name("input.json"))
+        if inputs.get("base_scene_ref") and not (inputs.get("attack_result") or inputs.get("scenario_data_folder_path")):
             continue
-        if out.get("status") != "success":
-            continue
-        res = out.get("result") or {}
-        if not isinstance(res, dict) or not _extract_pdm_metrics(res):
-            continue
+        res = envelope.get("result")
+        if not isinstance(res, dict):
+            raise ValueError(f"Expected Tool 06 result object: {output}")
+        src_outcome, src_v0 = _read_source_failure_info(source_outputs, before=output.parent)
         ok, reasons, info = audit_tool06_result(
-            res,
-            src_outcome=src_outcome,
-            src_v0=src_v0,
-            threshold=threshold,
-            min_violation_step=min_violation_step,
+            res, src_outcome=src_outcome, src_v0=src_v0,
+            threshold=threshold, min_violation_step=min_violation_step,
         )
+        info["policy_result_ref"] = str(output)
+        base_token, edit_ref = _evaluated_edit(edit_outputs, inputs, before=output.parent)
+        if base_token:
+            info["base_token"] = base_token
+        if edit_ref is not None:
+            info["edit_result_ref"] = str(edit_ref)
         if ok:
-            return {"passed": True, "reasons": [], "info": info}
+            if base_token:
+                return {"passed": True, "reasons": [], "info": info}
+            reasons = ["Tool 06 result cannot be linked to the evaluated Tool 05 scene"]
         if not latest_reasons:
-            latest_reasons = reasons
-            latest_info = info
+            latest_reasons, latest_info = reasons, info
     return {
         "passed": False,
-        "reasons": latest_reasons or ["no successful policy_runner rollout with valid PDM metrics"],
+        "reasons": latest_reasons or ["no successful edited policy_runner rollout"],
         "info": latest_info,
     }
 
 
-def extract_succeeded_base_scene_token(run_dir: str | Path, *, max_pdm_score: float | None = None, min_violation_step: int = 6) -> str | None:
-    threshold = get_pdm_failure_threshold(max_pdm_score)
-    """Return the base scene_token ONLY if Tool 05 succeeded AND (if Tool 06 ran) closed-loop PDM < max_pdm_score."""
-    tools_dir = Path(run_dir) / "tools"
-    if not tools_dir.is_dir():
-        return None
-    # If policy_runner (Tool 06) ran in this run, require at least one evaluation with score < max_pdm_score
-    t06_dirs = sorted(tools_dir.glob("step_*_policy_runner"))
-    if t06_dirs:
-        passed_failure_gate = False
-        for t06_dir in reversed(t06_dirs):
-            out_p = t06_dir / "output.json"
-            if not out_p.is_file():
-                continue
-            try:
-                out = json.loads(out_p.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            if out.get("status") != "success":
-                continue
-            res = out.get("result") or {}
-            src_outcome, src_v0 = _read_source_failure_info(tools_dir)
-            ok_audit, _, _ = audit_tool06_result(
-                res, src_outcome=src_outcome, src_v0=src_v0, threshold=threshold, min_violation_step=min_violation_step
-            )
-            if ok_audit:
-                passed_failure_gate = True
-                break
-        if not passed_failure_gate:
-            return None
-    step_dirs = sorted(tools_dir.glob("step_*_attack_vehicle_editor"))
-    for step_dir in reversed(step_dirs):
-        out_path = step_dir / "output.json"
-        if not out_path.is_file():
-            continue
-        try:
-            output = json.loads(out_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if output.get("status") != "success":
-            continue
-        result = output.get("result") or {}
-        if result.get("status") != "completed":
-            continue
-        # Extract base scene_token from input.json scene_ref or result.scene_id
-        in_path = step_dir / "input.json"
-        if in_path.is_file():
-            try:
-                inp = json.loads(in_path.read_text(encoding="utf-8"))
-                ref = inp.get("scene_ref")
-                if isinstance(ref, dict):
-                    tok = normalize_scene_token(ref.get("scene_token") or ref.get("scene_id"))
-                    if tok:
-                        return tok
-            except (OSError, json.JSONDecodeError):
-                pass
-        tok = normalize_scene_token(result.get("scene_token") or result.get("scene_id"))
-        if tok:
-            return tok
-    return None
+def extract_succeeded_base_scene_token(
+    run_dir: str | Path, *, max_pdm_score: float | None = None, min_violation_step: int = 6
+) -> str | None:
+    """Return the base scene identified by a passing Tool 06 rollout."""
+    audit = audit_run_for_finish(run_dir, pdm_threshold=max_pdm_score, min_violation_step=min_violation_step)
+    return audit["info"]["base_token"] if audit["passed"] else None
 
 
 def record_run_if_configured(run_dir: str | Path, *, run_id: str | None = None) -> str | None:
@@ -435,52 +464,29 @@ def classify_run_result(
                 pass
         break
 
-    # Inspect Tool 06 runs with strict hard gates (mode match + vs>=6 + solvable/RL-ready + speed sanity)
-    src_outcome, src_v0 = _read_source_failure_info(tools_dir)
-    best_class2 = None
-    for t06_dir in reversed(sorted(tools_dir.glob("step_*_policy_runner"))):
-        out_p = t06_dir / "output.json"
-        if not out_p.is_file():
-            continue
-        try:
-            out = json.loads(out_p.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if out.get("status") != "success":
-            continue
-        res = out.get("result") or {}
-        sub = _extract_pdm_metrics(res)
-        score = sub.get("score")
-        if not isinstance(score, (int, float)):
-            continue
-        fvs = sub.get("first_violation_step")
-        ok_audit, audit_reasons, _ = audit_tool06_result(
-            res, src_outcome=src_outcome, src_v0=src_v0, threshold=threshold, min_violation_step=min_violation_step
-        )
-        if ok_audit:
-            return {
-                "bucket": "class_1_success",
-                "pdm_score": float(score),
-                "first_violation_step": float(fvs) if isinstance(fvs, (int, float)) else None,
-                "base_scene_token": extract_succeeded_base_scene_token(rdir, max_pdm_score=threshold, min_violation_step=min_violation_step) or last_base_token,
-                "tool05_status": tool05_status,
-                "threshold": threshold,
-                "reason": f"pdm={float(score):.4f} < {threshold} (mode={src_outcome}, vs={fvs}, RL-ready)",
-            }
-        if best_class2 is None:
-            reason = "; ".join(audit_reasons)
-            best_class2 = {
-                "bucket": "class_2_retry_speed",
-                "pdm_score": float(score),
-                "first_violation_step": float(fvs) if isinstance(fvs, (int, float)) else None,
-                "base_scene_token": last_base_token,
-                "tool05_status": tool05_status,
-                "threshold": threshold,
-                "reason": reason,
-            }
-
-    if best_class2 is not None:
-        return best_class2
+    audit = audit_run_for_finish(rdir, pdm_threshold=threshold, min_violation_step=min_violation_step)
+    info = audit["info"]
+    score = info.get("pdm_score")
+    if audit["passed"]:
+        return {
+            "bucket": "class_1_success",
+            "pdm_score": score,
+            "first_violation_step": info["first_violation_step"],
+            "base_scene_token": info["base_token"],
+            "tool05_status": "completed",
+            "threshold": threshold,
+            "reason": f"pdm={score:.4f} < {threshold} (mode={info['src_outcome']}, RL-ready)",
+        }
+    if score is not None:
+        return {
+            "bucket": "class_2_retry_speed",
+            "pdm_score": score,
+            "first_violation_step": info["first_violation_step"],
+            "base_scene_token": None,
+            "tool05_status": tool05_status,
+            "threshold": threshold,
+            "reason": "; ".join(audit["reasons"]),
+        }
 
     return {
         "bucket": "class_3_no_result",

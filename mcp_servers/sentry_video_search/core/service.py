@@ -217,6 +217,7 @@ def _finish(
     timings: dict[str, float],
     total_start: float,
     scene_ref: dict[str, Any] | None = None,
+    top_candidates: list[dict[str, Any]] | None = None,
 ) -> VideoSearchResult:
     timings["total_seconds"] = round(time.perf_counter() - total_start, 3)
     result = VideoSearchResult(
@@ -229,6 +230,7 @@ def _finish(
         source_file=hit.get("source_file"),
         source_segment={key: float(hit[key]) for key in ("start_time", "end_time") if key in hit},
         scene_ref=scene_ref,
+        top_candidates=top_candidates,
     )
     _write_json(current_run("sentry_video_search").output / RESULT_LOG, {"status": "success", **result.to_dict()})
     return result
@@ -349,22 +351,44 @@ def search_local(
         timings.update(rerank_details.get("timings") or {})
 
         scene_ref = None
+        top_candidates: list[dict[str, Any]] | None = None
         if bind_source is not None:
             stage_start = time.perf_counter()
             candidates = {item["candidate_index"]: item for item in rerank_details["candidates"]}
             ranked = sorted(rerank_details["ranked_results"], key=lambda item: item["relevance_score"], reverse=True)
             rejected = []
+            bound_list: list[dict[str, Any]] = []
+            seen_tokens: set[str] = set()
+            first_valid_index = None
             for index, match in enumerate(ranked):
                 candidate = candidates[match["candidate_index"]]
                 source = candidate["source_file"]
                 try:
-                    scene_ref = bind_source(source)
+                    ref = bind_source(source)
                 except (FileNotFoundError, ValueError, KeyError, TypeError, AttributeError) as exc:
                     rejected.append({**match, "source_file": source, "reason": str(exc)})
-                else:
+                    continue
+                tok = str((ref or {}).get("scene_token") or "")
+                if tok and tok in seen_tokens:
+                    continue
+                if tok:
+                    seen_tokens.add(tok)
+                if scene_ref is None:
+                    scene_ref = ref
                     best = {**candidate, "similarity_score": match["relevance_score"]}
-                    rerank_details["ranked_results"] = ranked[index:]
+                    first_valid_index = index
+                bound_list.append({
+                    "rank": len(bound_list) + 1,
+                    "scene_token": tok,
+                    "relevance_score": round(float(match["relevance_score"]), 4),
+                    "source_file": source,
+                    "scene_ref": ref,
+                })
+                if len(bound_list) >= 4:
                     break
+            if first_valid_index is not None:
+                rerank_details["ranked_results"] = ranked[first_valid_index:]
+            top_candidates = bound_list or None
             timings["scene_binding_seconds"] = round(time.perf_counter() - stage_start, 3)
             rerank_details["scene_binding_rejections"] = rejected
             if scene_ref is None:
@@ -385,6 +409,7 @@ def search_local(
             timings=timings,
             total_start=total_start,
             scene_ref=scene_ref,
+            top_candidates=top_candidates,
         )
     except Exception as exc:
         timings["total_seconds"] = round(time.perf_counter() - total_start, 3)

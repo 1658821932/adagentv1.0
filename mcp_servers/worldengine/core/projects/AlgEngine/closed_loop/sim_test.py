@@ -151,11 +151,9 @@ async def run_inference_loop(model, cfg, logger):
 
         step = 0
         scene_step = 0
-        force_reinitialize = False
         MAX_STEP = cfg.sim.maximum_step
 
         while step <= MAX_STEP:
-            retry_count = 0
             if step == 0 and _STARTUP is not None:
                 _STARTUP.begin('first_plan_total')
             logger.info(f"processing {os.path.basename(current_queue[-1])}")
@@ -214,28 +212,12 @@ async def run_inference_loop(model, cfg, logger):
             step += 1
             scene_step += 1
 
-            reinit = file_monitor._reinitialize_queue(force_reinitialize=force_reinitialize)
-            if not reinit:
-                if os.path.exists(stop_file_path):
-                    logger.info(f"Stop signal file detected in sim_test: {stop_file_path}")
-                    logger.info("Exiting inference loop due to stop signal")
-                    break
-                update_queue = file_monitor.get_current_queue()
-                current_queue = list(update_queue)
-                while not update_queue:
-                    if retry_count < 300:
-                        update_queue = file_monitor.get_current_queue()
-                        current_queue = list(update_queue)
-                        retry_count += 1
-                        time.sleep(1)
-                    else:
-                        logger.info("Retry count exceeded, reinitializing queue")
-                        reinit = file_monitor._reinitialize_queue(force_reinitialize=True)
-                        current_queue = list(file_monitor.file_history)
-                        scene_step = 0
-                        break
-            else:
-                current_queue = list(file_monitor.file_history)
+            next_queue, starts_scene = file_monitor.next_inference_queue()
+            if next_queue is None:
+                logger.info("Exiting inference loop after simulator completion: %s", stop_file_path)
+                break
+            current_queue = next_queue
+            if starts_scene:
                 scene_step = 0
 
     finally:

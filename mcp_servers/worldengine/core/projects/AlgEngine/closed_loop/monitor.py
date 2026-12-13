@@ -151,6 +151,34 @@ class AsyncFileMonitor:
                 return initialize_flag
         return False
 
+    def next_inference_queue(self) -> tuple[Optional[List[str]], bool]:
+        """Return the next complete queue and whether it starts a new scene."""
+        if self._reinitialize_queue():
+            return self._initialized_history(), True
+
+        for _ in range(300):
+            if self._completion_signaled():
+                return None, False
+            queue = self.get_current_queue()
+            if queue:
+                return queue, False
+            time.sleep(1)
+
+        self.logger.info("No next frame received; waiting for the next scene or completion")
+        if self._reinitialize_queue(force_reinitialize=True):
+            return self._initialized_history(), True
+        if self._completion_signaled():
+            return None, False
+        raise RuntimeError("Planner could not initialize the next scene before simulation completion")
+
+    def _completion_signaled(self) -> bool:
+        return self.stop_file_path is not None and os.path.exists(self.stop_file_path)
+
+    def _initialized_history(self) -> List[str]:
+        if len(self.file_history) != self.max_history:
+            raise RuntimeError(f"Expected {self.max_history} initialized frames, got {len(self.file_history)}")
+        return list(self.file_history)
+
     def get_current_queue(self) -> List[str]:
         """Get next idx matching file in the current directory"""
         try:

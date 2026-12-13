@@ -102,3 +102,6 @@ mcp_servers/worldengine_failure_analysis/core/configs/complete.json
 /test_pipeline.py
 /test_rerank_parallel.py
 /.worktrees/
+
+# Local memory journals and derived profiles
+/memory/store/

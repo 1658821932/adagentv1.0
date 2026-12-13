@@ -13,6 +13,6 @@ DESCRIPTION = make_description(
     rules=[
         'The query is compact: match environment, road form, ego direction and required clear space; do not require planned edits, other-vehicle motion, conflict or policy failure.',
         'Local index only. match_score measures relevance; tool04 checks structural suitability.',
-        'scene_ref is the full bound scene; source_segment is the index-match range; video_path is the exported clip, not a synchronized multi-camera crop. alternatives contain distinct ranks 2 and 3.',
+        'scene_ref is the full bound scene; source_segment is the index-match range; video_path is the exported clip, not a synchronized multi-camera crop. top_candidates contains up to 4 reranked scenes, each with relevance_score, scene_ref, and scene_memory (road/ego facts + edit/rescue history). Review all top_candidates and choose the best-matching scene_ref for edit_planner instead of blindly taking rank 1.',
     ],
 )
