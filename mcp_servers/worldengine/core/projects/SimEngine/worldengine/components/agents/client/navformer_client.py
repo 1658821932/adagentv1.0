@@ -161,13 +161,15 @@ class NAVFormerClient(BaseClient):
             angular_velocities=local_angular_velocities[::5],
         )
 
-    def process_frame(self, frame_data, step: int):
+    def process_frame(self, frame_data, step: int, write_frame: bool = True):
         frame_data = self._postprocess_frame_data(frame_data)
         self.episode_data_processed[step] = frame_data
         self.seq_index.append(step)
         self.episode_data_processed = self.parse_clip(
             self.episode_data_processed, self.seq_index
         )
+        if not write_frame:
+            return
         filename = frame_data["log_token"] + "_" + str(step) + ".pkl"
         filepath = self.data_folder / filename
         filepath.parent.mkdir(parents=True, exist_ok=True)

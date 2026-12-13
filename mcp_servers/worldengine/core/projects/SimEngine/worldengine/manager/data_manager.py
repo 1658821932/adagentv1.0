@@ -261,9 +261,13 @@ class DataManager(BaseManager):
             if frame_data:
                 token = frame_data['token']
                 self.episode_data[token] = frame_data
-                if self.engine.global_config.use_planner_actions:
-                    ego_client = self.engine.managers['agent_manager'].ego_agent.client
-                    ego_client.process_frame(frame_data, self.engine.episode_step)
+                ego_client = self.engine.managers['agent_manager'].ego_agent.client
+                if hasattr(ego_client, 'process_frame'):
+                    ego_client.process_frame(
+                        frame_data,
+                        self.engine.episode_step,
+                        write_frame=bool(self.engine.global_config.use_planner_actions),
+                    )
 
     def after_step(self):
         return {}

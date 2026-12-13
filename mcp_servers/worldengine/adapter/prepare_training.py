@@ -49,8 +49,6 @@ def populate_expert_future_from_target_traj(info: dict, rewards: dict) -> bool:
         return True
     raw_tt = rewards.get("target_traj_rear")
     if raw_tt is None:
-        raw_tt = rewards.get("target_traj")
-    if raw_tt is None:
         return False
     tt = np.asarray(raw_tt, dtype=np.float64)
     if tt.shape != (8, 2) or not np.isfinite(tt).all():
@@ -230,7 +228,7 @@ def prepare(args):
         lwf_imi_w = float(os.environ.get("WE_LWF_IMI_WEIGHT", "1.0"))
         cfg.model.planning_head.update(rl_finetuning=False, reward_shaping=True, lwf_da_weight=lwf_da_w, lwf_imi_weight=lwf_imi_w,
             vocab_path=str(runtime / "data/alg_engine/test_8192_kmeans.npy"))
-        if args.get("kl_weight") is not None:
+        if cfg.model.planning_head.get("rl_finetuning") and args.get("kl_weight") is not None:
             rl_w = dict(cfg.model.planning_head.get("rl_loss_weight", {}))
             rl_w["kl"] = float(args["kl_weight"])
             if os.environ.get("WE_RL_ENTROPY_WEIGHT") is not None:

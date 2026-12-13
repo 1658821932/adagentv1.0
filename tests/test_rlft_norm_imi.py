@@ -109,7 +109,10 @@ class TestPrepareTrainingNormImi(unittest.TestCase):
             "ego2global": l2g.copy(),
             "gt_fut_bbox_sdc_mask": np.zeros((1, 8, 1), dtype=bool),
         }
-        self.assertFalse(pt.populate_expert_future_from_target_traj(bad_info, {"target_traj": tt_world[:4]}))
+        self.assertFalse(pt.populate_expert_future_from_target_traj(bad_info, {"target_traj_rear": tt_world[:4]}))
+        self.assertFalse(bool(bad_info["gt_fut_bbox_sdc_mask"].any()))
+        # Legacy center-only target_traj without target_traj_rear must not silently fall back
+        self.assertFalse(pt.populate_expert_future_from_target_traj(bad_info, {"target_traj": tt_world}))
         self.assertFalse(bool(bad_info["gt_fut_bbox_sdc_mask"].any()))
 
 
