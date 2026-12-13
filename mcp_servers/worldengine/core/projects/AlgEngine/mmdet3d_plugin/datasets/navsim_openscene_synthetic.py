@@ -151,6 +151,7 @@ class NavSimOpenSceneE2EFineTuneSynthetic(NavSimOpenSceneE2EFineTune):
                 pdm[k] = np.array(pdm[k], dtype=np.float32)
 
             info['pdm'] = pdm
+            info['synthetic_log_name'] = synthetic_log_name
             info['log_name'] = log_name
             valid_idx.append(i)
 
@@ -235,11 +236,17 @@ class NavSimOpenSceneE2EFineTuneSynthetic(NavSimOpenSceneE2EFineTune):
 
         # -1 for synthetic data, 0 for normal data, 1 for failed data
         # len(finetuning_mask) == len(data_infos)
-        self.finetuning_mask = [-1] * len_syn_infos + normal_finetuning_mask
+        syn_finetuning_mask = [int(info.get('fail_mask', -1)) for info in synthetic_data_infos]
+        self.finetuning_mask = syn_finetuning_mask + normal_finetuning_mask
         # len(label) == len(index_map), used in DistributedGlobalRatioSampler
-        self.label = [0] * len(self.fail_index_map) + [1] * len(normal_index_map)
+        self.label = [1 if self.finetuning_mask[idx] == 0 else 0 for idx in self.index_map]
 
-        logger.info(f'After filtering dataset: fail + synthetic:{len(self.fail_index_map)}')
+        n_normal_imi = sum(1 for idx in self.index_map if self.finetuning_mask[idx] == 0)
+        n_syn_fail = len(self.index_map) - n_normal_imi
+        logger.info(
+            f'After filtering dataset: total:{len(self.index_map)} '
+            f'(fail + synthetic:{n_syn_fail}, normal_imi:{n_normal_imi})'
+        )
 
         return data_infos
 
@@ -302,7 +309,7 @@ class NavSimOpenSceneE2EFineTuneSynthetic(NavSimOpenSceneE2EFineTune):
         if 'syn_name' in info:
             data = info['pdm']
             for k in data.keys():
-                if k in ['IL_plan_idx', 'target_point']:
+                if k in ['IL_plan_idx', 'target_point', 'target_traj', 'target_traj_rear']:
                     continue
                 # emit the pdm's score
                 if data[k].shape[0] > 8192:

@@ -10,6 +10,7 @@ class TrainingData(InputModel):
     token_file: NonEmptyStr = Field(description='Token-selection file matching the training scenes.')
     rollout_dir: NonEmptyStr | None = Field(default=None, description='RLFT openscene_format directory with meta_datas/, sensor_blobs/, pdms_pkl/, plan_idx.csv and official all_scenes_pdm_averages_*.csv.')
     vocab_path: NonEmptyStr | None = Field(default=None, description='RLFT (8192,40,3) trajectory vocabulary used to generate the supplied candidate rewards.')
+    normal_token_file: NonEmptyStr | None = Field(default=None, description='Optional RLFT normal-scene token/log_name file (YAML tokens list or one per line) whose frames receive fail_mask=0 and expert-trajectory imitation loss (loss.imi).')
 
 class Input(InputModel):
     training_mode: Literal['ilft', 'rlft'] = Field(default='ilft', description='Post-training objective; required data depends on this mode.')
@@ -44,8 +45,8 @@ class Input(InputModel):
         if self.training_mode == "ilft":
             if not t.ann_file:
                 raise ValueError("ilft requires training_data.ann_file")
-            if t.rollout_dir or t.vocab_path or t.manifest_path:
-                raise ValueError("rollout_dir/vocab_path belong to rlft, not ilft")
+            if t.rollout_dir or t.vocab_path or t.manifest_path or t.normal_token_file:
+                raise ValueError("rollout_dir/vocab_path/normal_token_file belong to rlft, not ilft")
         else:
             if not t.rollout_dir or not t.vocab_path:
                 raise ValueError("rlft requires training_data.rollout_dir and vocab_path")

@@ -701,8 +701,12 @@ class DenseRewardManager(BaseManager):
             os.makedirs(os.path.dirname(pkl_path), exist_ok=True)
             # IL_plan_idx
             self._convert_trajectory(rear_position=rear_position, current_heading=current_heading)
-            target_traj = self._traj_info[SD.POSITION][step_idx + 1 : step_idx + self.engine.global_config['reward_sampling_poses'] + 1, :2]
-            target_traj = target_traj - ego_position
+            fut_slice = slice(step_idx + 1, step_idx + self.engine.global_config['reward_sampling_poses'] + 1)
+            fut_pos = self._traj_info[SD.POSITION][fut_slice, :2]
+            target_traj = fut_pos - ego_position
+            fut_hdg = np.asarray(self._traj_info[SD.HEADING][fut_slice], dtype=np.float64).reshape(-1)
+            fut_rear = fut_pos - self.rear_axle_to_center * np.column_stack([np.cos(fut_hdg), np.sin(fut_hdg)])
+            target_traj_rear = fut_rear - rear_position
             target_point = self._traj_info[SD.POSITION][step_idx + 1, :2]
             all_traj_points = self.center_traj[:, ::5, :2]
             all_traj_points = all_traj_points[:,1,:2]
@@ -710,7 +714,8 @@ class DenseRewardManager(BaseManager):
             best_idx = np.argmin(losses)
             pdm_results.update({
                 'IL_plan_idx': best_idx,
-                'target_traj': target_traj
+                'target_traj': target_traj,
+                'target_traj_rear': target_traj_rear,
             })
 
             with open(pkl_path, 'wb') as f:

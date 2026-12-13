@@ -42,6 +42,8 @@ def train_policy(input_data: dict[str, Any]) -> TrainingResult:
         _path(data["ann_file"], "training_data.ann_file")
     else:
         _path(data["vocab_path"], "training_data.vocab_path")
+        if data.get("normal_token_file"):
+            _path(data["normal_token_file"], "training_data.normal_token_file")
         if not Path(data["rollout_dir"]).expanduser().is_dir():
             raise FileNotFoundError("training_data.rollout_dir must be a WE openscene_format directory")
 

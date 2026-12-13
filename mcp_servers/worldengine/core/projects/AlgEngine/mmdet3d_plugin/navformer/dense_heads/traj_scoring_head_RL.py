@@ -285,20 +285,16 @@ class TrajScoringHeadRL(nn.Module):
         loss_dict = dict()
         # imitation_loss
         vocab = result["trajectory_vocab"][None, :, 4::5, :2]
-        dist = torch.linalg.norm(vocab - sdc_planning[..., :2], dim=-1) * sdc_planning_mask[:, :, :, 0]
+        plan_mask = sdc_planning_mask[:, :, :, 0]
+        dist = torch.linalg.norm(vocab - sdc_planning[..., :2], dim=-1) * plan_mask
         imi_label = torch.argmin(dist.sum(-1), dim=-1)
-        import os as _os_imi
-        if _os_imi.environ.get("WE_NORM_IMI_SUFFIX", "") and sdc_planning_mask.sum() == 0 and "orig_imi" in result:
-            _safe = (gt_pdm_score["drivable_area_compliance"] > 0.5) & (gt_pdm_score["no_at_fault_collisions"] > 0.5) & (gt_pdm_score["score"] > 0.8)
-            _masked_orig = result["orig_imi"].detach().masked_fill(~_safe, -1e9)
-            _has_safe = _safe.any(dim=-1)
-            imi_label = torch.where(_has_safe, torch.argmax(_masked_orig, dim=-1), imi_label)
 
         if 'fail_mask' in gt_pdm_score.keys():
             soft_imi_label = torch.softmax(-dist.sum(-1),dim=-1)
             expert_score = gt_pdm_score['score'][torch.arange(imi_label.shape[0]), imi_label]
-            # if the nearest expert label is not the correct one, we don't use the expert label
-            imi_mask = (expert_score > 0.8).float()
+            has_valid_plan = plan_mask[:, 0, :].sum(dim=-1) > 0
+            # if the nearest expert label is not valid (score <= 0.8 or missing future GT), don't use it
+            imi_mask = ((expert_score > 0.8) & has_valid_plan).float()
             if self.hard_case_no_imi:
                 # for hard cases (fail_mask == 1) and synthetic cases (fail_mask == -1), we don't use the expert label
                 imi_mask[gt_pdm_score['fail_mask'] != 0] = 0

@@ -14,6 +14,64 @@ from pdm_filter import load_scene_scores, failed_scene_anchors
 REWARDS = ("score", "no_at_fault_collisions", "drivable_area_compliance",
            "ego_progress", "time_to_collision_within_bound", "comfort")
 
+
+def load_normal_scene_keys(path: Path) -> set[str]:
+    text = path.read_text(encoding="utf-8")
+    keys: set[str] = set()
+    try:
+        parsed = yaml.safe_load(text)
+    except yaml.YAMLError:
+        parsed = None
+    if isinstance(parsed, dict) and isinstance(parsed.get("tokens"), list):
+        keys = {str(x).strip() for x in parsed["tokens"] if str(x).strip()}
+    elif isinstance(parsed, list):
+        keys = {str(x).strip() for x in parsed if str(x).strip()}
+    else:
+        for line in text.splitlines():
+            item = line.strip()
+            if item and not item.startswith("#"):
+                keys.add(item)
+    if not keys:
+        raise ValueError(f"normal_token_file contains no scene tokens/log_names: {path}")
+    return keys
+
+
+def populate_expert_future_from_target_traj(info: dict, rewards: dict) -> bool:
+    """Populate WE-format 8-step gt_fut_bbox_sdc_{lidar,global,mask} from SimEngine target_traj.
+
+    SimEngine dense_reward_manager stores `target_traj` as shape (8, 2) world-frame
+    deltas `human_pos[step+1 : step+9, :2] - ego_position`. Rotating by
+    `inv(lidar2global)[:2, :2]` yields the frame-local LiDAR future trajectory
+    consumed by `TrajScoringHeadRL.loss()` (`dist` vs `test_8192_kmeans[:, 4::5, :2]`).
+    """
+    existing_mask = info.get("gt_fut_bbox_sdc_mask")
+    if existing_mask is not None and int(np.asarray(existing_mask, dtype=bool).sum()) == 8:
+        return True
+    raw_tt = rewards.get("target_traj_rear")
+    if raw_tt is None:
+        raw_tt = rewards.get("target_traj")
+    if raw_tt is None:
+        return False
+    tt = np.asarray(raw_tt, dtype=np.float64)
+    if tt.shape != (8, 2) or not np.isfinite(tt).all():
+        return False
+    l2g = np.asarray(info["lidar2global"], dtype=np.float64)
+    g2l = np.linalg.inv(l2g)
+    tt_lidar = (g2l[:2, :2] @ tt.T).T
+
+    gt_fut_lidar = np.zeros((1, 8, 9), dtype=np.float32)
+    gt_fut_lidar[0, :, :2] = tt_lidar.astype(np.float32)
+    gt_fut_global = np.zeros((1, 8, 9), dtype=np.float64)
+    ego_xy_global = np.asarray(info["ego2global"], dtype=np.float64)[:2, 3]
+    gt_fut_global[0, :, :2] = ego_xy_global[None, :] + tt
+    gt_fut_mask = np.ones((1, 8, 1), dtype=bool)
+
+    info["gt_fut_bbox_sdc_lidar"] = gt_fut_lidar
+    info["gt_fut_bbox_sdc_global"] = gt_fut_global
+    info["gt_fut_bbox_sdc_mask"] = gt_fut_mask
+    return True
+
+
 def require_file(p):
     p = Path(p).expanduser().resolve()
     if not p.is_file():
@@ -75,10 +133,18 @@ def prepare(args):
         failed = failed_scene_anchors(scene_scores, allowed, max_score=max_pdm_score)
         if not failed:
             raise ValueError(f"No scene matching closed-loop PDM filter (max_score={max_pdm_score}) among the requested tokens")
+        normal_keys = (
+            load_normal_scene_keys(require_file(data["normal_token_file"]))
+            if data.get("normal_token_file")
+            else set()
+        )
         name = "agent_rollout"
         history = 3
         cache = {}
         reward_frames = selected = 0
+        normal_frames = normal_frames_with_expert_traj = synthetic_frames = 0
+        normal_logs: set[str] = set()
+        synthetic_logs: set[str] = set()
         valid_by_log = {}
         for info in infos:
             info["syn_name"] = name
@@ -90,6 +156,8 @@ def prepare(args):
             log_name = info["log_name"]
             step = int(info["frame_idx"])
             anchor = log_name.split("-", 2)[-1]
+            is_normal = bool(normal_keys) and (log_name in normal_keys or anchor in normal_keys)
+            info["fail_mask"] = 0 if is_normal else -1
             if step < history or anchor not in failed or info.get("invalid", False):
                 continue
             reward_file = rollout / "pdms_pkl" / (log_name + "_step_" + str(step) + "_scores.pkl")
@@ -101,6 +169,14 @@ def prepare(args):
                 if a.shape != (8192,) or not np.isfinite(a).all():
                     raise ValueError("Invalid reward vector: " + key)
                 clean[key] = a
+            if is_normal:
+                normal_frames += 1
+                normal_logs.add(log_name)
+                if populate_expert_future_from_target_traj(info, rewards):
+                    normal_frames_with_expert_traj += 1
+            else:
+                synthetic_frames += 1
+                synthetic_logs.add(log_name)
             # Edited rollouts can share source frame tokens. The loader uses
             # this packed token as sample_idx, so namespace it before both writes.
             key = f"rollout:{log_name}:{step}"
@@ -114,6 +190,10 @@ def prepare(args):
             selected += 1
         if not valid_by_log or not cache:
             raise ValueError("No matching rollout rewards for the failed scenes")
+        if normal_keys and normal_frames == 0:
+            raise ValueError("normal_token_file matched 0 selected training frames")
+        if normal_frames > 0 and normal_frames_with_expert_traj == 0:
+            raise ValueError("Normal frames matched normal_token_file, but 0 frames had valid 8-step expert target_traj")
         for log_name in valid_by_log:
             all_steps = sorted(int(i["frame_idx"]) for i in infos if i["log_name"] == log_name)
             if all_steps != list(range(16)) or sorted(valid_by_log[log_name]) != list(range(3, 16)):
@@ -162,6 +242,9 @@ def prepare(args):
         report.update(metadata_frames=len(infos), reward_frames=reward_frames,
             reward_key_scheme="rollout:log_name:frame_idx", reward_keys=len(cache),
             selected_scenes=len(failed), selected_samples=selected,
+            normal_scenes=len(normal_logs), normal_frames=normal_frames,
+            normal_frames_with_expert_traj=normal_frames_with_expert_traj,
+            synthetic_scenes=len(synthetic_logs), synthetic_frames=synthetic_frames,
             failure_filter=filter_desc,
             pdm_scores_file=str(scores_file),
             rollout_dir=str(rollout), reward_source="actual WE candidate scores",
