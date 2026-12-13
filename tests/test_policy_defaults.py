@@ -109,3 +109,33 @@ def test_other_native_and_pdm_validation_remains_strict():
         Input.model_validate(dict(max_frame_per_scene=24,num_history=4,sampling_poses=8))
     with pytest.raises(ValueError,match='baseline/attack scene paths'):
         Input.model_validate(dict(execution_mode='pdm_closed_loop'))
+
+
+def test_tool05_probe_skips_dense_rewards_while_formal_tool06_collects(monkeypatch):
+    from tools.tool05_attack_vehicle_editor.internal_orchestrator import _run_lightweight_sim
+    from tools.tool06_policy_runner import real
+
+    requests = []
+
+    def simulate(payload):
+        requests.append(payload)
+        return {
+            "pdm_subscores": {"overall_average": {"score": 0.25, "first_violation_step": 7}},
+            "ego_sim_frames_path": "/test/ego.json",
+        }
+
+    monkeypatch.setattr(real, "run_policy", simulate)
+    edit = {
+        "simulation_input": {
+            "scenario_data_folder_path": "/test/scenes",
+            "asset_folder_path": "/test/assets",
+            "scenario_pkl_file_name": "scene.pkl",
+        },
+    }
+
+    result = _run_lightweight_sim(edit)
+    assert result["status"] == "ok"
+    assert result["pdm_score"] == 0.25 and result["first_violation_step"] == 7
+    assert real.run({"attack_result": edit})["status"] == "success"
+    assert [request["with_dense_reward_manager"] for request in requests] == [False, True]
+    assert requests[0]["max_frame_per_scene"] == requests[1]["max_frame_per_scene"]

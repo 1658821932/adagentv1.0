@@ -26,8 +26,11 @@ def _ckpt_tag(ckpt_override: str | None = None) -> str:
 
 def _maybe_export_rollout_bev(res: dict, scenario_pkl: str | None) -> str | None:
     try:
-        rdir = Path(str(res.get("result_dir") or "")).expanduser()
-        if not rdir.is_dir() or not scenario_pkl:
+        raw_dir = str(res.get("result_dir") or "").strip()
+        if not raw_dir or not scenario_pkl:
+            return None
+        rdir = Path(raw_dir).expanduser()
+        if not rdir.is_dir():
             return None
         from tools.tool07_failure_case_filter.real import _export_rollout_bev
         return _export_rollout_bev(rdir, scenario_pkl)
@@ -76,7 +79,7 @@ def run(input_data: dict) -> dict:
         if not sim_in:
             return {"status": "error", "tool": "policy_runner", "error": {"type": "export_failed", "message": f"Failed to export unedited base scene: {exported}"}}
         clean.setdefault("execution_mode", "native")
-        clean["with_dense_reward_manager"] = True  # lazy dense reward: 0s overhead when PDM>=threshold, instant RL-ready if unedited base fails!
+        clean.setdefault("with_dense_reward_manager", False)
         clean.setdefault("visualize_video", False)
         clean.setdefault("visualize_BEV", False)
         clean.update({k: sim_in[k] for k in ("scenario_data_folder_path", "asset_folder_path", "scenario_pkl_file_name")})
@@ -93,8 +96,7 @@ def run(input_data: dict) -> dict:
                 shutil.copyfile(bev, cached_bev)
         return {"status": "success", "tool": "policy_runner", "result": res}
 
-    # Always enable lazy dense reward on edited-scene evaluations (skips 8192-vocab in 0s when PDM>=threshold, avoids duplicate Tool 06 re-runs!)
-    clean["with_dense_reward_manager"] = True
+    # Input supplies the training default; never override explicit score-only requests.
     payload = Input.model_validate(clean).model_dump(exclude_none=True, exclude={"attack_result", "base_scene_ref"})
     if payload.get("execution_mode") == "pdm_closed_loop":
         try:

@@ -101,17 +101,23 @@ def prepare(args):
                 if a.shape != (8192,) or not np.isfinite(a).all():
                     raise ValueError("Invalid reward vector: " + key)
                 clean[key] = a
-            cache[info["token"]] = clean
+            # Edited rollouts can share source frame tokens. The loader uses
+            # this packed token as sample_idx, so namespace it before both writes.
+            key = f"rollout:{log_name}:{step}"
+            if key in cache:
+                raise ValueError(f"Duplicate rollout reward key: {key}")
+            info.setdefault("source_frame_token", info["token"])
+            info["token"] = key
+            cache[key] = clean
             reward_frames += 1
             valid_by_log.setdefault(log_name, []).append(step)
             selected += 1
-        future = 8
         if not valid_by_log or not cache:
             raise ValueError("No matching rollout rewards for the failed scenes")
         for log_name in valid_by_log:
             all_steps = sorted(int(i["frame_idx"]) for i in infos if i["log_name"] == log_name)
-            if all_steps != list(range(len(all_steps))) or len(all_steps) < history + 1 + future:
-                raise ValueError("Each rollout needs contiguous history and future frames (at least 12)")
+            if all_steps != list(range(16)) or sorted(valid_by_log[log_name]) != list(range(3, 16)):
+                raise ValueError(f"Training requires frames 0..15 and rewards 3..15: {log_name}")
         if not selected:
             raise ValueError("No training samples remain in the PDM-zero failure scenes")
         for rel in ["projects", "data/raw/nuplan", "data/alg_engine/ckpts"]:
@@ -154,6 +160,7 @@ def prepare(args):
         filter_desc = (f"closed-loop PDM total score < {max_pdm_score}"
                        if max_pdm_score is not None else "closed-loop PDM total score == 0")
         report.update(metadata_frames=len(infos), reward_frames=reward_frames,
+            reward_key_scheme="rollout:log_name:frame_idx", reward_keys=len(cache),
             selected_scenes=len(failed), selected_samples=selected,
             failure_filter=filter_desc,
             pdm_scores_file=str(scores_file),
@@ -178,8 +185,15 @@ def prepare(args):
     bs = int(args["samples_per_gpu"]) if args.get("samples_per_gpu") is not None else 1
     nw = int(args["workers_per_gpu"]) if args.get("workers_per_gpu") is not None else 0
     cfg.data.update(samples_per_gpu=bs, workers_per_gpu=nw)
-    if args.get("warmup_iters") is not None and cfg.get("lr_config"):
-        cfg.lr_config["warmup_iters"] = int(args["warmup_iters"])
+    if cfg.get("lr_config"):
+        if args.get("warmup_iters") is not None:
+            cfg.lr_config["warmup_iters"] = int(args["warmup_iters"])
+        # Fix MMCV CosineAnnealing 0-decay bug when epochs == 1 (default by_epoch=True never decays in 1 epoch)
+        lr_by_epoch_env = os.environ.get("WE_LR_BY_EPOCH")
+        if lr_by_epoch_env is not None:
+            cfg.lr_config["by_epoch"] = lr_by_epoch_env.strip().lower() not in ("0", "false", "no")
+        elif int(args["epochs"]) == 1:
+            cfg.lr_config["by_epoch"] = False
     cfg.load_from = args["base_checkpoint"]
     cfg.resume_from = None
     cfg.total_epochs = args["epochs"]

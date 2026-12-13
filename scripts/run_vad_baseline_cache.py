@@ -93,19 +93,11 @@ def _detect_gpus() -> list[str]:
 
 
 def _extract_scene_pdm_subscores(pdm_subscores: dict[str, Any] | None, token: str) -> dict[str, Any] | None:
-    if not isinstance(pdm_subscores, dict):
-        return None
-    scenes = pdm_subscores.get("scenes") or {}
-    if isinstance(scenes, dict):
-        for k, v in scenes.items():
-            if k == token or k.endswith(token):
-                return dict(v)
-        if len(scenes) == 1:
-            return dict(next(iter(scenes.values())))
-    overall = pdm_subscores.get("overall_average")
-    if isinstance(overall, dict):
-        return dict(overall)
-    return None
+    scenes = (pdm_subscores or {}).get("scenes") or {}
+    matches = [v for k, v in scenes.items() if k.rsplit("-", 1)[-1] == token]
+    if len(matches) != 1 or "score" not in matches[0]:
+        raise ValueError(f"Missing or ambiguous scene score: {token}")
+    return dict(matches[0])
 
 
 def _build_baseline_frames_and_bev(
@@ -559,7 +551,6 @@ def _process_batch_scenes(
         rollout_dir = r.get("rollout_dir")
         if not rollout_dir or not Path(rollout_dir).is_dir():
             raise RuntimeError(f"Missing rollout_dir in tool06 batch result: {rollout_dir}")
-        batch_scores = r.get("batch_results") or {}
         per_scene_s = round(elapsed_s / max(1, len(valid_tokens)), 2)
 
         summaries: list[dict[str, Any]] = []
@@ -579,7 +570,7 @@ def _process_batch_scenes(
                 max_frames=max_frames,
                 margin_m=margin_m,
             )
-            scene_pdm = batch_scores.get(tok) or _extract_scene_pdm_subscores(r.get("pdm_subscores"), tok)
+            scene_pdm = _extract_scene_pdm_subscores(r.get("pdm_subscores"), tok)
             metrics = {
                 "scene_token": tok,
                 "checkpoint_path": str(checkpoint_path),

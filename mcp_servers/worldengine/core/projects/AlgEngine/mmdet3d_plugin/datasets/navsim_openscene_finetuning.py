@@ -157,8 +157,18 @@ class NavSimOpenSceneE2EFineTune(NavSimOpenSceneE2E):
             fm = self.finetuning_mask[index]
             import os as _os
             _suf = _os.environ.get("WE_NORM_IMI_SUFFIX", "")
-            if _suf and str(self.data_infos[index].get("log_name", "")).endswith(_suf):
+            _ln = str(self.data_infos[index].get("log_name", ""))
+            if _suf and _ln.endswith(_suf):
                 fm = 0
+            _tf = _os.environ.get("WE_NORM_IMI_TOKENS_FILE", "")
+            if _tf:
+                _cache = getattr(self, "_we_norm_imi_tokens_cache", None)
+                if _cache is None:
+                    with open(_tf, "r", encoding="utf-8") as _f:
+                        _cache = {line.strip() for line in _f if line.strip()}
+                    self._we_norm_imi_tokens_cache = _cache
+                if _ln in _cache or _ln.split("-")[-1] in _cache:
+                    fm = 0
             data_info['fail_mask'] = fm
         else:
             data_info['fail_mask'] = 0

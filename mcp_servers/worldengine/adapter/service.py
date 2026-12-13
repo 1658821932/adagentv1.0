@@ -63,6 +63,7 @@ def run_simulation(config_path: str, checkpoint_path: str, model_name: str, data
             raise ValueError("num_scenarios must be positive")
         env["NUM_SCENARIOS"] = str(num_scenarios)
     env["SCENARIO_ASSET_NAME"] = asset_name or data_type
+    scenario_folder = None
     if scenario_data_folder_path:
         scenario_folder = Path(scenario_data_folder_path).expanduser()
         if not scenario_folder.is_absolute():
@@ -107,7 +108,7 @@ def run_simulation(config_path: str, checkpoint_path: str, model_name: str, data
             value = options[key]
             env[env_key] = str(value).lower() if isinstance(value, bool) else str(value)
     # Serialize the source using the simulator's NumPy version. Inputs remain untouched.
-        stage_dir = current_run("worldengine").input / "compatible_scenarios"
+    stage_dir = current_run("worldengine").input / "compatible_scenarios"
     if scenario_folder is not None and (scenario_folder / "deleted_tracks.json").is_file():
         stage_dir.mkdir(parents=True, exist_ok=True)
         (stage_dir / "deleted_tracks.json").write_text((scenario_folder / "deleted_tracks.json").read_text(encoding="utf-8"), encoding="utf-8")

@@ -70,6 +70,9 @@ class Input(InputModel):
             for k in ("scenario_data_folder_path", "asset_folder_path", "scenario_pkl_file_name"):
                 if not data.get(k) and sim.get(k):
                     data[k] = sim[k]
+            if data.get("execution_mode", "native") == "native" and not data.get("scenario_data_folder_path"):
+                reason = ((atk.get("native_export") or {}).get("reason") or atk.get("reason") or "missing simulation_input")
+                raise ValueError(f"attack_result has no executable native simulation_input ({reason})")
             if not data.get("collision_target_track") and atk.get("target_track") and data.get("execution_mode", "native") == "native":
                 data["collision_target_track"] = atk["target_track"]
         return data
