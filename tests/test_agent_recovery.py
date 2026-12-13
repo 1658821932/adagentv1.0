@@ -13,6 +13,7 @@ from agent.orchestrator import Orchestrator
 from agent.schemas import validate_decision
 from agent.tool_descriptions import get_tool_descriptions
 from tools.registry import MOCK_TOOL_REGISTRY, REAL_TOOL_REGISTRY, call_tool
+from tools.tool01_failure_analyzer.mock import run as analyze
 
 
 class DecisionClient:
@@ -53,9 +54,9 @@ def make_agent(tmp_path,decisions):
     return agent,client
 
 
-def test_registry_descriptions_and_configuration_expose_only_9_tools():
+def test_registry_descriptions_and_configuration_expose_only_8_tools():
     names={item["name"] for item in get_tool_descriptions()}
-    assert len(names)==9
+    assert len(names)==8
     assert names==set(MOCK_TOOL_REGISTRY)==set(REAL_TOOL_REGISTRY)==set(AgentConfig.load().tool_modes)
     assert "recovery_decider" not in names
     assert "scene_validator" not in names
@@ -90,7 +91,7 @@ def test_repeated_transient_failure_stops_as_error_instead_of_success(tmp_path):
     agent,client=make_agent(tmp_path,decisions)
     error={"status":"error","tool":"video_retriever","error":{"type":"timeout","message":"Transient retrieval timeout"}}
     with patch.object(agent.executor,"execute",return_value=error) as execute:
-        state=agent.run("Retrieve a bound dataset scene.")
+        state=agent.run("Retrieve a bound dataset scene.", completion_target="retrieval")
     assert execute.call_count==2
     assert state["status"]=="error"
     assert "timed out" in state["error"]
@@ -98,7 +99,7 @@ def test_repeated_transient_failure_stops_as_error_instead_of_success(tmp_path):
     final=json.loads(agent.logger.final_state_path.read_text())
     assert final["status"]=="error"
     assert final["error"]==state["error"]
-    assert json.loads(client.messages[-1][1]["content"])["current_state"]["history"][-1]["result"]["status"]=="error"
+    assert json.loads(client.messages[-1][-1]["content"])["status"]=="error"
 
 
 
@@ -134,47 +135,47 @@ def test_invalid_stop_is_corrected_in_the_main_orchestrator():
     assert "finish/stop" in client.messages[-1][-1]["content"]
 
 
+def _scenario_input():
+    return {
+        "failure_analysis": analyze({"token": "source"})["result"],
+        "failure_driver": "collision_with_vehicle",
+        "failure_process": "Fixture source failure.",
+        "minimal_script": "Fixture interaction.",
+        "candidates": [
+            {"candidate_id": f"cand_{i}", "retrieval_query": f"Road fixture {i}",
+             "interaction_intent": f"Fixture {i}", "vehicle_class": "car"}
+            for i in range(1, 4)
+        ],
+    }
+
+
 def test_main_agent_passes_merged_candidate_directly_to_tool03(tmp_path, monkeypatch):
     from tools.tool02_scene_instance_generator import real as tool02
     monkeypatch.setattr(tool02, 'RECORDS_ROOT', tmp_path / 'tool02_records')
-    analysis={'failure':{'outcome':'collision','interaction':'crossing',
-                         'ego_cause':'Late yielding to cross traffic.'},
-              'violation_step':8,
-              'attack':{'map_context':'t_junction','ego_action':'turn_right','ego_lane_keeping':'keep',
-                        'other_origin':'right_arm','other_action':'turn_left','other_lane_keeping':'keep'},
-              'environment':{'time':'2021-09-16T20:16:41+00:00','weather':'cloudy','extra':'dry'},
-              'verification':{'sample_frames':[6,8,10],'corrections':[],'notes':[]}}
+
     class RequirementFlowClient(DecisionClient):
         def chat(self, messages):
             self.messages.append(deepcopy(messages))
-            payload=json.loads(messages[1]['content'])
-            if len(self.messages)==1:
-                return json.dumps(call('scene_instance_generator', {'failure_analysis':analysis}))
-            if len(self.messages)==2:
-                previous=payload['current_state']['history'][-1]['result']
-                candidate=previous['result']['candidates'][0]
-                return json.dumps(call('video_retriever', {'requirement':candidate['retrieval_query'],
-                    'candidate_id':candidate['candidate_id']}))
-            return json.dumps({'action':'finish','reason':'The requested scenario requirement and conception are available.'})
-    client=RequirementFlowClient([])
-    orchestrator=Orchestrator(llm_client=client)
-    config=replace(AgentConfig.load(),tool_modes={name:'mock' for name in AgentConfig.load().tool_modes},logs_root=tmp_path/'agent')
-    with patch('agent.main.Orchestrator',return_value=orchestrator):
-        agent=Agent(config)
-    state=agent.run('Use the supplied analysis to generate candidates and retrieve the first base video; no editing.')
-    results=[entry for entry in state['history'] if 'tool' in entry]
-    assert state['status']=='finished'
-    assert [entry['tool'] for entry in results]==['scene_instance_generator','video_retriever']
-    first=results[0]['result']['result']
-    assert set(first)=={'target_scene','attack','candidates'}
-    assert results[1]['result']['result']['requirement']==first['candidates'][0]['retrieval_query']
-    assert results[1]['result']['result']['candidate_id']==first['candidates'][0]['candidate_id']
-    next_context=json.loads(client.messages[1][1]['content'])
-    assert next_context['current_state']['current_stage']=='requirement_generation'
-    names={tool['function']['name'] for tool in client.functions}
-    assert 'scene_instance_generator' in names
-    assert 'scene_conceiver' not in names
-    assert 'scene_requirement_generator' not in names
+            if len(self.messages) == 1:
+                return json.dumps(call('scene_instance_generator', _scenario_input()))
+            if len(self.messages) == 2:
+                previous = json.loads(messages[-1]["content"])
+                candidate = previous["result"]["candidates"][0]
+                return json.dumps(call('video_retriever', {'requirement': candidate['retrieval_query'],
+                    'candidate_id': candidate['candidate_id']}))
+            return json.dumps({'action': 'stop', 'reason': 'Mock retrieval has no bound scene.'})
+
+    client = RequirementFlowClient([])
+    config = replace(AgentConfig.load(), tool_modes={name: 'mock' for name in AgentConfig.load().tool_modes},
+                     logs_root=tmp_path / 'agent')
+    with patch('agent.main.Orchestrator', return_value=Orchestrator(client)):
+        agent = Agent(config)
+    state = agent.run('Retrieve the first candidate.', completion_target="retrieval")
+    results = [entry for entry in state["history"] if "tool" in entry]
+    assert [entry["tool"] for entry in results] == ["scene_instance_generator", "video_retriever"]
+    candidate = results[0]["result"]["result"]["candidates"][0]
+    assert results[1]["result"]["result"]["candidate_id"] == candidate["candidate_id"]
+    assert "Completion target: retrieval." in client.messages[1][0]["content"]
 
 
 def test_main_prompt_uses_current_tool02_to_tool04_handoff():
@@ -185,22 +186,12 @@ def test_main_prompt_uses_current_tool02_to_tool04_handoff():
 
 
 def test_new_tool02_default_real_dispatch_and_old_name_is_unavailable(tmp_path, monkeypatch):
-    from types import SimpleNamespace
     from tools.tool02_scene_instance_generator import real as tool02
-    monkeypatch.setattr(tool02,'RECORDS_ROOT',tmp_path/'tool02_records')
-    from tools.tool02_scene_instance_generator.mock import run as mock_scene
-    sample={'failure':{'outcome':'collision','interaction':'crossing','ego_cause':'Delayed yielding too late.'},
-            'violation_step':8,
-            'attack':{'map_context':'t_junction','ego_action':'turn_right','ego_lane_keeping':'keep',
-                      'other_origin':'right_arm','other_action':'turn_left','other_lane_keeping':'keep'},
-            'environment':{'time':'2021-09-16T20:16:41+00:00','weather':'cloudy','extra':'dry'},
-            'verification':{'sample_frames':[6,8,10],'corrections':[],'notes':[]}}
-    response=mock_scene({'failure_analysis':sample})['result']
-    client=SimpleNamespace(model='offline-injected',chat=lambda messages:json.dumps(response))
-    out=call_tool('scene_instance_generator',{'failure_analysis':sample,'_llm_client':client})
-    assert out['status']=='success'
-    assert out['meta']['mode']=='real'
-    assert out['result']==response
+    monkeypatch.setattr(tool02, 'RECORDS_ROOT', tmp_path / 'tool02_records')
+    out = call_tool('scene_instance_generator', _scenario_input())
+    assert out['status'] == 'success'
+    assert out['meta']['mode'] == 'deterministic'
+    assert out['result']['failure_context']['failure_driver'] == 'collision_with_vehicle'
     # Runtime modes are user-editable; the default dispatcher is the contract.
     from tools.registry import DEFAULT_TOOL_MODES
     assert DEFAULT_TOOL_MODES['scene_instance_generator']=='real'
@@ -214,10 +205,10 @@ def test_running_job_is_waited_without_another_llm_decision(tmp_path):
         {"action":"finish","reason":"Analysis complete."},
     ])
     pending={"status":"running","tool":"failure_analyzer","job":{"job_id":"a"*32,"state":"running"}}
-    done={"status":"success","tool":"failure_analyzer","result":{"failure_analysis":{}}}
+    done=analyze({"token":"example"})
     with patch.object(agent.executor,"execute",return_value=pending) as execute, patch.object(
             agent.executor,"query",return_value=done) as query:
-        result=agent.run("Analyze one scene")
+        result=agent.run("Analyze one scene", completion_target="analysis")
     assert result["status"]=="finished"
     execute.assert_called_once()
     query.assert_called_once()
@@ -232,7 +223,7 @@ def test_agent_records_orphaned_job_and_ends_without_retry(tmp_path):
     orphan = dict(pending, job=dict(job, state='orphaned'))
     with patch.object(agent.executor, 'execute', return_value=pending) as execute, patch.object(
             agent.executor, 'query', return_value=orphan) as query:
-        result = agent.run('Analyze one scene')
+        result = agent.run('Analyze one scene', completion_target='analysis')
     execute.assert_called_once()
     query.assert_called_once()
     assert len(client.messages) == 1

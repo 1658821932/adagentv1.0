@@ -10,7 +10,7 @@ const parent = 'run_20261112_060801_663582';
 
 test('follow-up includes selected parent; new conversation has no parent', () => {
   assert.deepEqual(conversationSubmission('  继续  ', parent), { task: '继续', resume_from: parent });
-  assert.deepEqual(conversationSubmission('新任务', null), { task: '新任务' });
+  assert.deepEqual(conversationSubmission('新任务', null, 'analysis'), { task: '新任务', completion_target: 'analysis' });
 });
 
 test('history groups all runs in one conversation under its latest status', () => {
@@ -40,15 +40,15 @@ test('old server cannot silently turn a follow-up into an unrelated fresh task',
   assert.equal(modern.length,2);
   assert.equal(JSON.parse(modern[1].options.body).resume_from,parent);
   modern.length=0;
-  await submitConversation(newServer,'全新任务',null);
+  await submitConversation(newServer,'全新任务',null,'retrieval');
   assert.equal(modern.length,1);
-  assert.deepEqual(JSON.parse(modern[0].options.body),{task:'全新任务'});
+  assert.deepEqual(JSON.parse(modern[0].options.body),{task:'全新任务',completion_target:'retrieval'});
 });
 
 test('CLI flags preserve the exact follow-up text and cannot become extra options', () => {
   const text = '--resume-from fake; $(untrusted)\n继续';
-  assert.deepEqual(agentArguments(text, parent), ['-m', 'agent.main', '--resume-from', parent, '--', text]);
-  assert.deepEqual(agentArguments(text), ['-m', 'agent.main', '--', text]);
+  assert.deepEqual(agentArguments(text, parent, 'analysis'), ['-m', 'agent.main', '--completion-target', 'analysis', '--resume-from', parent, '--', text]);
+  assert.deepEqual(agentArguments(text, null, 'retrieval'), ['-m', 'agent.main', '--completion-target', 'retrieval', '--', text]);
 });
 
 test('valid history can be continued, malformed or missing parents are rejected', async () => {
@@ -56,8 +56,16 @@ test('valid history can be continued, malformed or missing parents are rejected'
   try {
     await mkdir(join(root, parent));
     await writeFile(join(root, parent, 'run.json'), JSON.stringify({ task: 'original task' }));
-    assert.deepEqual(await prepareRunRequest({ task: '继续', resume_from: parent }, root), { task: '继续', resume_from: parent });
-    assert.deepEqual(await prepareRunRequest({ task: 'new' }, root), { task: 'new', resume_from: null });
+    await assert.rejects(prepareRunRequest({ task: '继续', resume_from: parent }, root), /请选择完成目标/);
+    assert.deepEqual(await prepareRunRequest({ task: '继续', resume_from: parent, completion_target: 'analysis' }, root),
+      { task: '继续', resume_from: parent, completion_target: 'analysis' });
+    await writeFile(join(root, parent, 'run.json'), JSON.stringify({ task: 'original task', completion_target: 'analysis' }));
+    assert.deepEqual(await prepareRunRequest({ task: '继续', resume_from: parent }, root),
+      { task: '继续', resume_from: parent, completion_target: 'analysis' });
+    await assert.rejects(prepareRunRequest({ task: '继续', resume_from: parent, completion_target: 'training' }, root), /沿用/);
+    await assert.rejects(prepareRunRequest({ task: 'new' }, root), /请选择完成目标/);
+    assert.deepEqual(await prepareRunRequest({ task: 'new', completion_target: 'retrieval' }, root),
+      { task: 'new', resume_from: null, completion_target: 'retrieval' });
     for (const value of ['../elsewhere', '/tmp/run_x', 'run_missing', 42]) {
       await assert.rejects(prepareRunRequest({ task: '继续', resume_from: value }, root));
     }

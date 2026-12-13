@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import re
 
+from agent.completion import require_target
 from agent.state import AgentState
 
 RUN_ID = re.compile(r'run_\d{8}_\d{6}_\d+')
@@ -28,7 +29,7 @@ def load_json(path, default=None):
     return json.loads(path.read_text(encoding='utf-8'))
 
 
-def recover(logs_root, run_id, message):
+def recover(logs_root, run_id, message, *, completion_target=None):
     """Return (state, lineage, pending_call); never mutate a parent artifact."""
     if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
         raise ValueError('Invalid continuation run ID')
@@ -49,7 +50,20 @@ def recover(logs_root, run_id, message):
         saved = load_json(folder/'state.json', {})
     if not isinstance(saved, dict):
         raise ValueError('Continuation checkpoint is not an object')
-    state = AgentState(saved.get('task') or metadata.get('original_task') or metadata['task'])
+    parent_target = metadata.get("completion_target")
+    if parent_target is None:
+        if completion_target is None:
+            raise ValueError("Historical run has no completion_target; specify it explicitly to resume")
+        target = require_target(completion_target)
+    else:
+        target = require_target(parent_target)
+        if completion_target is not None and require_target(completion_target) != target:
+            raise ValueError("Continuation cannot change the parent completion_target")
+    state_target = saved.get("completion_target")
+    if state_target is not None and state_target != target:
+        raise ValueError("Continuation checkpoint completion_target does not match the run target")
+    state = AgentState(saved.get('task') or metadata.get('original_task') or metadata['task'],
+                       completion_target=target)
     history = deepcopy(saved.get('history', []))
     if not isinstance(history, list) or any(not isinstance(entry, dict) for entry in history):
         raise ValueError('Continuation checkpoint history is malformed')

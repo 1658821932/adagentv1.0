@@ -17,6 +17,7 @@ export async function conversationDetails(runDir) {
   const state = await json(join(runDir, 'final_state.json')) || await json(join(runDir, 'state.json')) || {};
   return {
     continuation_supported: true,
+    completion_target: meta.completion_target ?? null,
     original_task: meta.original_task || state.task || meta.task || '',
     parent_run_id: meta.parent_run_id || null,
     conversation_id: meta.conversation_id || basename(runDir),
@@ -37,9 +38,9 @@ export function createRunCoordinator({ root, logsRoot = join(root, 'logs'), pyth
     return null;
   }
 
-  function launch(task, resumeFrom) {
+  function launch(task, resumeFrom, completionTarget) {
     return new Promise((resolve, reject) => {
-      const proc = spawn(python, agentArguments(task, resumeFrom), {
+      const proc = spawn(python, agentArguments(task, resumeFrom, completionTarget), {
         cwd: root, detached: true, env: { ...env, PYTHONUNBUFFERED: '1' },
         stdio: ['ignore', 'pipe', 'pipe'],
       });
@@ -100,7 +101,7 @@ export function createRunCoordinator({ root, logsRoot = join(root, 'logs'), pyth
         try { request = await prepareRunRequest(body, logsRoot); }
         catch (failure) { throw error(400, failure.message); }
         if (await persistedActive()) throw error(409, '已有主 Agent 在后台执行，请等待完成或先停止');
-        return await launch(request.task, request.resume_from);
+        return await launch(request.task, request.resume_from, request.completion_target);
       } finally { accepting = false; }
     },
   };

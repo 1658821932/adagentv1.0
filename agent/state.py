@@ -24,8 +24,9 @@ TOOL_STAGE_MAP = {
 class AgentState:
     """State container for a single Agent run."""
 
-    def __init__(self, task: str):
+    def __init__(self, task: str, *, completion_target: str | None = None):
         self.task = task
+        self.completion_target = completion_target
         self.history = []
         self.current_step = 0
         self.current_stage = "planning"
@@ -89,6 +90,7 @@ class AgentState:
 
         return {
             "task": self.task,
+            "completion_target": self.completion_target,
             "history": self.history,
             "current_step": self.current_step,
             "current_stage": self.current_stage,

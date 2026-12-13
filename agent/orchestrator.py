@@ -146,10 +146,14 @@ class Orchestrator:
         return dict(action="error",error_type="decision_validation_failed",
                     validation_errors=errors,reason="Function call failed validation after configured correction attempts")
 
-    def decide_turn(self, session, *, step=None):
+    def decide_turn(self, session, *, step=None, completion_target):
         """Native conversational turn: compact if needed -> project session -> call functions."""
         compact_if_needed(session, self.llm_client)
         system_prompt = Path(__file__).with_name("prompt.md").read_text(encoding="utf-8").strip()
+        from agent.completion import TARGETS
+
+        _, artifact = TARGETS[completion_target]
+        system_prompt += f"\n\nCompletion target: {completion_target}. Finish requires {artifact}."
         errors = []
         for attempt in range(self.decision_correction_attempts + 1):
             conversation = project_to_llm_messages(system_prompt, session)

@@ -48,6 +48,7 @@ class RunLogger:
         logs_root: Optional[Path] = None,
         lineage: Optional[Dict[str, Any]] = None,
         llm_reasoning_effort: Optional[str] = None,
+        completion_target: Optional[str] = None,
     ):
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         self.logs_root = Path(logs_root) if logs_root is not None else DEFAULT_LOGS_ROOT
@@ -79,6 +80,7 @@ class RunLogger:
         self.run_metadata = {
             "run_id": self.run_id,
             "task": task,
+            **({"completion_target": completion_target} if completion_target is not None else {}),
             "start_time": self._now(),
             "end_time": None,
             "status": "running",

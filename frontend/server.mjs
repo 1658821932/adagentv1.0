@@ -2,7 +2,7 @@
  * adagent 真实接入服务器
  * - 静态前端
  * - /api/runs           GET  历史运行列表
- * - /api/runs           POST {task} 发起真实 Agent 运行
+ * - /api/runs           POST {task, completion_target} 发起真实 Agent 运行
  * - /api/runs/:id       GET  运行详情（实时步骤：decision + 工具输入输出 + 产物）
  * - /api/runs/:id/stop  POST 停止运行
  * - /api/runs/:id/console GET 控制台输出
@@ -371,6 +371,7 @@ async function getRunDetail(runId) {
     llm_model: meta.llm_model || null,
     llm_reasoning_effort: meta.llm_reasoning_effort || meta.reasoning_effort || null,
     continuation_supported: true,
+    completion_target: meta.completion_target ?? null,
     original_task: meta.original_task || finalState?.task || meta.task || '',
     parent_run_id: meta.parent_run_id || null,
     conversation_id: meta.conversation_id || runId,
@@ -417,9 +418,9 @@ async function listRuns() {
 }
 
 /** 发起真实运行 */
-function launchRun(task, resumeFrom = null) {
+function launchRun(task, resumeFrom, completionTarget) {
   return new Promise((resolvePromise, reject) => {
-    const proc = spawn(PYTHON, agentArguments(task, resumeFrom), {
+    const proc = spawn(PYTHON, agentArguments(task, resumeFrom, completionTarget), {
       cwd: ROOT,
       detached: true,
       env: { ...process.env, PYTHONUNBUFFERED: '1' },
@@ -625,7 +626,7 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 409, { error: `已有运行进行中：${busy[0]}，请先停止或等待完成`, running: busy[0] });
       }
       try {
-        return sendJson(res, 200, await launchRun(request.task, request.resume_from));
+        return sendJson(res, 200, await launchRun(request.task, request.resume_from, request.completion_target));
       } catch (err) {
         return sendJson(res, 500, { error: String(err.message || err) });
       }

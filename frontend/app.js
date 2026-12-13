@@ -735,6 +735,13 @@ async function run(text){
   if (demoArmed) return playDemo(text.trim());
   const task = text.trim();
   const parentRun = viewingRun;
+  const targetSelect = document.querySelector('#completion-target');
+  const completionTarget = targetSelect.value;
+  if (!parentRun && !completionTarget) {
+    status.textContent = '请选择完成目标';
+    targetSelect.focus();
+    return;
+  }
   document.querySelector('#welcome')?.remove();
   prompt.value = '';
   setRunning(true);
@@ -748,7 +755,8 @@ async function run(text){
     beginRunView({ task, steps: [], status: 'running' });
   }
   try {
-    const { run_id } = await submitConversation(api, text, parentRun);
+    const { run_id } = await submitConversation(api, text, parentRun, completionTarget);
+    targetSelect.value = "";
     viewingRun = run_id;
     closeHistory();
     loadHistory({ force:true });
@@ -926,6 +934,7 @@ document.querySelector('#replay-btn').addEventListener('click', () => {
 });
 
 document.querySelector('#clear').addEventListener('click', () => {
+  document.querySelector('#completion-target').value = '';
   viewingRun = null; clearTimeout(pollTimer);
   replayToken += 1; unmountReplayBar(); replayBtn.classList.add('hidden');
   setRunning(false); messages.replaceChildren(); resetWorkbench();

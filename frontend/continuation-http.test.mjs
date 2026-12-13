@@ -26,11 +26,14 @@ class OfflineClient:
     base_url='https://example.invalid'
     def call_functions(self,messages,tools):
         time.sleep(.2)
-        context=json.loads(messages[1]['content'])
-        state=context['current_state'];history=state['history']
+        prior = next((m['content'] for m in messages if m['role']=='user' and isinstance(m['content'], str) and m['content'].startswith('Prior conversation checkpoint:')), None)
+        current = next(m['content'] for m in reversed(messages) if m['role']=='user' and isinstance(m['content'], str))
+        state = json.loads(prior.split('\\n', 1)[1]) if prior else dict(task=current,current_request=current,history=[])
+        history = state['history']
+        context = dict(task=state['task'], current_state=state, expected_target='Completion target: analysis.' in messages[0]['content'])
         with (root/'observed-contexts.jsonl').open('a') as handle:
             handle.write(json.dumps(context,ensure_ascii=False)+'\\n')
-        if not any(row.get('tool')=='failure_analyzer' for row in history):
+        if not any(row.get('tool')=='failure_analyzer' for row in history) and not any(m['role']=='tool' for m in messages):
             name='failure_analyzer';payload=dict(reason='offline fixture',arguments=dict(token='fixture'))
         else:
             name='finish';payload=dict(reason='offline fixture complete')
@@ -41,7 +44,8 @@ def executor_factory(**kwargs):
     def execute(name,arguments):
         with (root/'executed-tools.jsonl').open('a') as handle:
             handle.write(json.dumps(dict(tool=name,scope=executor.scope))+'\\n')
-        return dict(status='success',tool=name,result=dict(failure_analysis=dict(failure_type=['fixture'],failure_reason='offline fixture')))
+        from tools.tool01_failure_analyzer.mock import run
+        return run(arguments)
     executor.execute=execute
     return executor
 sys.argv=['agent.main',*sys.argv[3:]]
@@ -118,7 +122,7 @@ test(`${entry}: HTTP follow-up inherits state; new chat resets; duplicate starts
   const base = `http://127.0.0.1:${match[1]}`;
   if (entry === 'production') {
     const app = await (await fetch(base+'/app.js')).text();
-    assert.ok(app.includes('submitConversation(api, text, parentRun)'));
+    assert.ok(app.includes('submitConversation(api, text, parentRun, completionTarget)'));
     assert.ok(app.includes('createApiClient'));
     assert.equal((await fetch(base+'/conversation.js')).status,200);
     assert.equal((await fetch(base+'/api/config')).status,200);
@@ -134,10 +138,11 @@ test(`${entry}: HTTP follow-up inherits state; new chat resets; duplicate starts
     }
     throw new Error('offline run did not finish: ' + output);
   };
-  const firstResponse = await post(conversationSubmission('原任务：离线分析一次', null));
+  assert.equal((await post({ task: '缺少完成目标' })).status, 400);
+  const firstResponse = await post(conversationSubmission('原任务：离线分析一次', null, 'analysis'));
   const first = await firstResponse.json();
   assert.equal(firstResponse.status, 200, JSON.stringify(first));
-  const duplicate = await post(conversationSubmission('重复提交', null));
+  const duplicate = await post(conversationSubmission('重复提交', null, 'analysis'));
   assert.equal(duplicate.status, 409);
   const firstDetail = await finish(first.run_id);
   assert.equal(firstDetail.parent_run_id, null);
@@ -147,6 +152,8 @@ test(`${entry}: HTTP follow-up inherits state; new chat resets; duplicate starts
   assert.equal(secondResponse.status, 200, JSON.stringify(second));
   const secondDetail = await finish(second.run_id);
   assert.equal(secondDetail.parent_run_id, first.run_id);
+  assert.equal(secondDetail.completion_target, 'analysis');
+  assert.equal((await post({task: '改成训练', resume_from: second.run_id, completion_target: 'training'})).status, 400);
   assert.equal(secondDetail.conversation_id, first.run_id);
   assert.equal(secondDetail.original_task, '原任务：离线分析一次');
   assert.equal(secondDetail.continuation_supported, true);
@@ -156,9 +163,10 @@ test(`${entry}: HTTP follow-up inherits state; new chat resets; duplicate starts
   const contexts = (await readFile(join(root, 'observed-contexts.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
   const followup = contexts.find(c => c.current_state.current_request === '继续解释，不重复分析');
   assert.equal(followup.task, '原任务：离线分析一次');
+  assert.equal(followup.expected_target, true);
   assert.ok(followup.current_state.history.some(e => e.tool === 'failure_analyzer'));
   assert.equal((await readFile(join(root, 'executed-tools.jsonl'), 'utf8')).trim().split('\n').length, 1);
-  const thirdResponse = await post(conversationSubmission('新任务：从头离线分析', null));
+  const thirdResponse = await post(conversationSubmission('新任务：从头离线分析', null, 'analysis'));
   const third = await thirdResponse.json();
   assert.equal(thirdResponse.status, 200, JSON.stringify(third));
   const thirdDetail = await finish(third.run_id);

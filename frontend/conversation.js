@@ -1,6 +1,7 @@
 /** A follow-up belongs to the selected run until the user starts a new chat. */
-export function conversationSubmission(task, viewingRun) {
-  return { task: task.trim(), ...(viewingRun ? { resume_from: viewingRun } : {}) };
+export function conversationSubmission(task, viewingRun, target) {
+  return { task: task.trim(), ...(viewingRun ? { resume_from: viewingRun } : {}),
+    ...(target ? { completion_target: target } : {}) };
 }
 
 export function groupConversationRuns(runs) {
@@ -29,8 +30,8 @@ export function groupConversationRuns(runs) {
 }
 
 /** Never silently launch a fresh task against a server that ignores resume_from. */
-export async function submitConversation(request, task, viewingRun) {
-  const body = conversationSubmission(task, viewingRun);
+export async function submitConversation(request, task, viewingRun, target) {
+  const body = conversationSubmission(task, viewingRun, target);
   if (viewingRun) {
     const parent = await request(`/api/runs/${viewingRun}`);
     if (!parent.continuation_supported) {

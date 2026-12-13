@@ -15,9 +15,10 @@ assert.ok(start>=0 && end>start && clearStart>=0 && clearEnd>clearStart);
 function fixture(request) {
   const calls=[], views=[], messages=[], handlers={};
   const classList={add(){},remove(){},toggle(){}};
+  const targetSelect={value:"",focus(){}};
   const context=vm.createContext({
-    document:{querySelector:selector=>({remove(){},addEventListener:(event,handler)=>{handlers[selector+':'+event]=handler;}})},
-    prompt:{value:'',placeholder:'',focus(){}},stopBtn:{disabled:false},replayBtn:{classList},demoBtn:{classList},
+    document:{querySelector:selector=>selector==="#completion-target" ? targetSelect : ({remove(){},addEventListener:(event,handler)=>{handlers[selector+':'+event]=handler;}})},
+    status:{textContent:''},prompt:{value:'',placeholder:'',focus(){}},stopBtn:{disabled:false},replayBtn:{classList},demoBtn:{classList},
     messages:{replaceChildren(){}},api:async(...args)=>{calls.push(args);return request(...args);},
     submitConversation,escape:String,message:(...args)=>messages.push(args),
     setRunning:value=>{context.running=value;},
@@ -28,7 +29,7 @@ function fixture(request) {
     running:false,demoArmed:false,viewingRun:'run_20261112_060801_663582',replayToken:0,pollTimer:null,
   });
   vm.runInContext(source.slice(start,end)+'\n'+source.slice(clearStart,clearEnd),context);
-  return {context,calls,views,messages,handlers};
+  return {context,calls,views,messages,handlers,targetSelect};
 }
 
 test('composer sends selected parent, loads child details, and guards against a second click',async()=>{
@@ -87,7 +88,11 @@ test('new conversation reset omits resume_from; demo still does not submit a rea
   f.handlers['#clear:click']();
   assert.equal(f.context.viewingRun,null);
   await f.context.run('全新任务');
-  assert.deepEqual(JSON.parse(f.calls[0][1].body),{task:'全新任务'});
+  assert.equal(f.calls.length, 0);
+  assert.match(f.context.status.textContent, /请选择/);
+  f.targetSelect.value = 'analysis';
+  await f.context.run('全新任务');
+  assert.deepEqual(JSON.parse(f.calls[0][1].body),{task:'全新任务',completion_target:'analysis'});
   const demo=fixture(async()=>{throw new Error('demo must not request APIs');});
   demo.context.demoArmed=true;
   await demo.context.run('播放示例');

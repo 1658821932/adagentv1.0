@@ -768,3 +768,6 @@ strong,b{color:inherit}
 .archived-run b{font-size:11px;font-weight:500;color:#587362}
 .archived-run p{font-size:11px;line-height:1.8;color:#72867a;margin:5px 0}
 .archived-run small{font:9px/1.6 ui-monospace,monospace;color:#9dab9f}
+
+.completion-target{display:flex;align-items:center;gap:8px;margin-bottom:8px;font-size:var(--f-2xs)}
+.completion-target select{font:inherit;color:inherit;background:transparent;border:1px solid #8886;border-radius:6px;padding:4px 8px}

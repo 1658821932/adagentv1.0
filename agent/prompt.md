@@ -20,11 +20,8 @@ Call exactly ONE declared function per turn; do not write a JSON decision in tex
 Function arguments are buffered and validated before execution. Partial streams never execute tools.
 
 # Task shape
-- A request that names one scene token together with one simulation archive means the whole pipeline:
-  analyse that archived failure, build an equivalent failing scene from the local dataset, attack it,
-  evaluate it natively with policy_runner (tool06), filter the score and post-train on it. Do not stop
-  after the analysis and do not ask which stage to run.
-- A request that names only one stage restricts the work to that stage.
+- The system specifies the completion target. Use the user's task to identify the scene and requested details within that target.
+- Run the stages needed to produce the declared target artifact.
 
 # Completion
 - Tool status=success means execution completed. Inspect its business result before advancing.
@@ -115,9 +112,9 @@ Function arguments are buffered and validated before execution. Partial streams 
 - `attack_vehicle_editor` (tool05) is the unified autonomous scene editor:
   - **Primary mode (`autonomous_goal`)**: pass `attack_input_ref` (Tool 04 `output.json`) + `autonomous_goal` (clearly stating the failure mechanism, ego behavior, and target interaction to reproduce). Tool 05 internally orchestrates 4 composable tools in any needed order: `delete_vehicles` (zero-copy dynamic vehicle removal), `edit_ego` (0-1.5s speed/trajectory with exact 3D reprojection), `add_attack_vehicle` (with built-in lightweight pre-attack ego simulation when needed), and standalone `verify_attack` (closed-loop failure check).
   - Once Tool 05 returns a verified scene, call `policy_runner` (tool06, `attack_result=...`, `with_dense_reward_manager=true`) to export the official RLFT training package and inspect the final `rollout_bev`.
-- Closed-loop self-correction (`policy_runner` tool06 -> `attack_vehicle_editor` tool05): after every `policy_runner` call, inspect both the returned `rollout_bev` image and metrics (`pdm_subscores.overall_average.score`, `first_violation_step`, `rlft_annotations.eligible_scene_count` / `vocab_solvability`). Takeover is at step 3 (`1.5s`); a valid failure needs `score < 0.5`, no immediate post-takeover violation (`first_violation_step` is `null` or `>= 6`, i.e. `t >= 3.0s`), and solvability (`eligible_scene_count >= 1`).
+- Closed-loop self-correction (`policy_runner` tool06 -> `attack_vehicle_editor` tool05): after every `policy_runner` call, inspect both the returned `rollout_bev` image and metrics (`pdm_subscores.overall_average.score`, `first_violation_step`, `rlft_annotations.eligible_scene_count` / `vocab_solvability`). Takeover is at step 3 (`1.5s`); a valid failure needs `score < 0.5`, no immediate post-takeover violation (`first_violation_step >= 6`, i.e. `t >= 3.0s`), and solvability (`eligible_scene_count >= 1`).
   - **Failure-mode fidelity check before finishing**: if source `outcome == "collision"`, you MUST achieve `no_at_fault_collisions < 1.0` (`NC < 1.0`) — NEVER finish on a pure `DAC = 0, NC = 1` off-road departure! If source `outcome == "road_departure"`, you MUST achieve `drivable_area_compliance < 1.0` (`DAC < 1.0`).
-  - **Do not over-edit**: if `edit_ego` alone already produces a valid, solvable, faithful failure matching the source `outcome` (`score < 0.5`, `first_violation_step` is `null` or `>= 6`, `eligible_scene_count >= 1`), proceed to finish immediately instead of adding extra vehicles.
+  - **Do not over-edit**: if `edit_ego` alone already produces a valid, solvable, faithful failure matching the source `outcome` (`score < 0.5`, `first_violation_step >= 6`, `eligible_scene_count >= 1`), keep that scene. Finish for a closed-loop target, or continue to training for a training target.
   - If `score >= 0.5` (no failure triggered): visually inspect `rollout_bev` to see why Ego survived, then adjust `ego_target_speed_mps` / `ego_route` or `attack_zone` / `attack_maneuver` / `revision_feedback` in Tool 05, or switch base scene via Tool 03 if the road/speed gap is too large.
   - If `score < 0.5` but `first_violation_step < 6` (`t < 3.0s`) or unsolvable (`eligible_scene_count == 0`): ease ego speed / start pose or soften the attack zone/timing so the danger lands in `[3.0, 7.5]s` with a solvable escape.
 - simulation_input is a prepared native scene package, not evidence of completed replay. If null, read the export failure; never substitute the unedited source. Editor rendered_videos are video artifacts; inspect returned checks and evidence scope before claiming acceptance.

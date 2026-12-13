@@ -47,8 +47,8 @@ def make_agent(root, decisions, max_steps=3):
 
 
 def parent_run(root):
-    logger=RunLogger('原任务：完整攻防并评估',10,'fixture','https://example.invalid',{},logs_root=root)
-    state=AgentState('原任务：完整攻防并评估')
+    logger=RunLogger('原任务：完整攻防并评估',10,'fixture','https://example.invalid',{},logs_root=root,completion_target='closed_loop')
+    state=AgentState('原任务：完整攻防并评估',completion_target='closed_loop')
     state.execution_scope=logger.run_id
     for step,tool,result in [
         (0,'video_retriever',dict(scene_ref=dict(scene_id='fixture',scene_token='fixture',
@@ -78,6 +78,12 @@ def parent_run(root):
     return logger
 
 
+def checkpoint(messages):
+    content = next(message["content"] for message in messages
+                   if message["role"] == "user" and message["content"].startswith("Prior conversation checkpoint:"))
+    return json.loads(content.split("\n", 1)[1])
+
+
 def fingerprint(folder):
     return {str(p.relative_to(folder)):hashlib.sha256(p.read_bytes()).hexdigest()
             for p in folder.rglob('*') if p.is_file()}
@@ -88,21 +94,22 @@ def test_followup_reuses_history_goal_references_and_original_execution_scope(tm
     before=fingerprint(parent.run_dir)
     reference=str(parent.run_dir/'tools/step_00_video_retriever/output.json')
     agent,client=make_agent(tmp_path,[
-        ('attack_vehicle_editor',dict(reason='repair complete',arguments=dict(scene_ref=reference,
-            operation='edit_existing',target_track='car',instruction='fixture'),execution=dict(retry=True))),
+        ('attack_vehicle_editor',dict(reason='repair complete',arguments=dict(attack_input_ref=str(parent.run_dir/'tools/step_01_edit_planner/output.json'),
+            autonomous_goal='fixture'),execution=dict(retry=True))),
         ('finish',dict(reason='本轮只测试恢复后的攻击工具')),
+        ('stop',dict(reason='闭环验收尚未完成')),
     ])
     with patch.object(agent.executor,'execute',return_value=dict(status='success',tool='attack_vehicle_editor',
                                                                 result=dict(status='fixture'))) as execute:
         state=agent.run('程序已修复，只重试攻击编辑',resume_from=parent.run_id)
-    assert state['status']=='finished'
-    context=json.loads(client.messages[0][1]['content'])
-    assert context['task']=='原任务：完整攻防并评估'
-    current=context['current_state']
+    assert state['status']=='error'
+    assert any('FINISH_REJECTED (closed_loop)' in entry.get('content', '') for entry in agent.session.entries)
+    current=checkpoint(client.messages[0])
+    assert current['task']=='原任务：完整攻防并评估'
     assert current['current_request']=='程序已修复，只重试攻击编辑'
     assert current['resume_context']['previous_error']=='old backend error'
     assert any(entry.get('result_ref')==reference for entry in current['history'])
-    assert len(json.dumps(context,ensure_ascii=False))<18000
+    assert len(json.dumps(current,ensure_ascii=False))<18000
     assert state['user_messages']==[dict(content='程序已修复，只重试攻击编辑',after_run_id=parent.run_id)]
     assert execute.call_count==1 and execute.call_args.args[0]=='attack_vehicle_editor'
     assert execute.call_args.args[1]['_execution']['retry'] is True
@@ -116,16 +123,16 @@ def test_followup_reuses_history_goal_references_and_original_execution_scope(tm
 
 def test_second_followup_keeps_original_task_and_previous_messages_once(tmp_path):
     parent=parent_run(tmp_path)
-    first,_=make_agent(tmp_path,[('finish',dict(reason='fixture'))])
+    first,_=make_agent(tmp_path,[('stop',dict(reason='fixture'))])
     first.run('先只解释原因',resume_from=parent.run_id)
-    second,client=make_agent(tmp_path,[('finish',dict(reason='fixture'))])
+    second,client=make_agent(tmp_path,[('stop',dict(reason='fixture'))])
     state=second.run('现在继续',resume_from=first.logger.run_id)
     assert state['task']=='原任务：完整攻防并评估'
     assert [m['content'] for m in state['user_messages']]==['先只解释原因','现在继续']
     assert second.executor.scope==parent.run_id
     assert second.logger.run_metadata['conversation_id']==parent.run_id
     assert len(state['history'])==7
-    assert json.loads(client.messages[0][1]['content'])['current_state']['current_request']=='现在继续'
+    assert checkpoint(client.messages[0])['current_request']=='现在继续'
 
 
 def test_old_checkpoint_recovers_completed_tool_files_but_not_private_streams(tmp_path):
@@ -146,8 +153,8 @@ def test_old_checkpoint_recovers_completed_tool_files_but_not_private_streams(tm
 
 
 def test_reconnect_completed_job_after_parent_died_before_result_checkpoint(tmp_path):
-    parent=RunLogger('分析一次',3,'fixture','https://example.invalid',{},logs_root=tmp_path/'runs')
-    state=AgentState('分析一次');state.execution_scope=parent.run_id
+    parent=RunLogger('分析一次',3,'fixture','https://example.invalid',{},logs_root=tmp_path/'runs',completion_target='analysis')
+    state=AgentState('分析一次',completion_target='analysis');state.execution_scope=parent.run_id
     state.add_decision(0,dict(action='call_tool',tool_name='failure_analyzer',arguments=dict(token='fixture'),reason='fixture'))
     parent.start_tool_call(0,'failure_analyzer',dict(token='fixture'))
     parent.save_state(state.to_dict())
@@ -162,8 +169,8 @@ def test_reconnect_completed_job_after_parent_died_before_result_checkpoint(tmp_
         result=agent.run('继续',resume_from=parent.run_id)
     assert result['status']=='finished' and submit.call_count==0
     assert len(client.messages)==1
-    context=json.loads(client.messages[0][1]['content'])['current_state']
-    assert any(e.get('tool')=='failure_analyzer' and e['result']['status']=='success' for e in context['history'])
+    assert any(message["role"] == "tool" and json.loads(message["content"])["result"]["token"] == "fixture"
+               for message in client.messages[0])
     recovered=json.loads((agent.logger.run_dir/'tools/step_01_failure_analyzer/input.json').read_text())
     assert recovered['_execution']['job_id']==job_id
 
@@ -183,7 +190,7 @@ def test_continuation_rejects_active_parent_and_escaping_paths(tmp_path):
 
 
 def test_unrecorded_pending_job_does_not_repeat_side_effects(tmp_path):
-    parent=RunLogger('fixture',1,'fixture','https://example.invalid',{},logs_root=tmp_path)
+    parent=RunLogger('fixture',1,'fixture','https://example.invalid',{},logs_root=tmp_path,completion_target='training')
     parent.start_tool_call(0,'policy_trainer',dict(fixture=True))
     parent.finalize(AgentState('fixture').to_dict())
     agent,_=make_agent(tmp_path,[])
@@ -217,6 +224,19 @@ def test_cli_resume_flag_preserves_literal_followup_without_network(tmp_path,mon
     monkeypatch.setattr(prewarm,'start',lambda:None)
     with patch('agent.config.AgentConfig.load',return_value=config), patch('agent.orchestrator.LLMClient',return_value=client):
         runpy.run_module('agent.main',run_name='__main__')
-    context=json.loads(client.messages[0][1]['content'])
+    context=checkpoint(client.messages[0])
     assert context['task']=='原任务：完整攻防并评估'
-    assert context['current_state']['current_request']==text
+    assert context['current_request']==text
+    assert client.messages[0][-1]['content']==text
+
+
+def test_legacy_parent_requires_explicit_target_and_new_parent_rejects_change(tmp_path):
+    legacy = RunLogger("legacy", 1, "fixture", "https://example.invalid", {}, logs_root=tmp_path)
+    legacy.finalize(AgentState("legacy").to_dict())
+    with pytest.raises(ValueError, match="Historical run has no completion_target"):
+        recover(tmp_path, legacy.run_id, "continue")
+    migrated, _, _ = recover(tmp_path, legacy.run_id, "continue", completion_target="analysis")
+    assert migrated.completion_target == "analysis"
+    parent = parent_run(tmp_path)
+    with pytest.raises(ValueError, match="cannot change"):
+        recover(tmp_path, parent.run_id, "continue", completion_target="training")
