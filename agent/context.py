@@ -58,6 +58,21 @@ def summarize(tool, payload):
                 result["available_cameras"]=list(cameras)
         else:
             result["scene_ref"]=deepcopy(scene)
+        if isinstance(payload.get("scene_memory"), dict):
+            result["scene_memory"] = deepcopy(payload["scene_memory"])
+        top_cands = payload.get("top_candidates")
+        if isinstance(top_cands, list) and top_cands:
+            compact_cands = []
+            for cand in top_cands[:4]:
+                if not isinstance(cand, dict):
+                    continue
+                item = pick(cand, ("rank", "scene_token", "relevance_score", "match_score", "scene_memory"))
+                cref = cand.get("scene_ref")
+                if isinstance(cref, dict):
+                    item["scene_ref"] = pick(cref, SCENE_FIELDS)
+                compact_cands.append(item)
+            if compact_cands:
+                result["top_candidates"] = compact_cands
     elif tool=="edit_planner":
         evidence=payload.get("evidence")
         if isinstance(evidence,dict):
@@ -134,7 +149,17 @@ def compact_state(source):
             original=deepcopy(payload)
             entry["result"]={**pick(envelope,("status","tool","job")), "result":summarize(tool,payload)}
             if isinstance(envelope.get("meta"),dict):
-                entry["result"]["meta"]=pick(envelope["meta"],("mode","model","elapsed_seconds","attempts"))
+                entry["result"]["meta"]=pick(envelope["meta"],(
+                    "mode","model","elapsed_seconds","attempts",
+                    "scene_rev","verified_rev","edit_completed","sim_executed","verify_valid","target_hit","budget_exhausted","candidate_ready_for_t06","deleted_tracks","target_track","autonomous_finished","autonomous_timed_out","last_verify_stale"
+                ))
+                lv = envelope["meta"].get("last_verify")
+                if isinstance(lv, dict):
+                    entry["result"]["meta"]["last_verify"] = pick(lv, (
+                        "status","pdm_score","no_at_fault_collisions","drivable_area_compliance",
+                        "ego_progress","time_to_collision_within_bound","first_violation_step",
+                        "pdm_threshold","scene_rev","sim_executed","verify_valid","early_violation","mode_match","triggered_failure","gate_reasons","error"
+                    ))
             entry["context_view"]="summary"
             entry["result"]["result_ref"]=reference
             hint=HANDOFF_HINTS.get(tool)
@@ -178,8 +203,8 @@ def compact_state(source):
     return state
 
 HANDOFF_HINTS = {
-    "video_retriever": "Handoff: pass result_ref verbatim as edit_planner.retrieval_result or attack_vehicle_editor.scene_ref; never retype this JSON.",
-    "attack_vehicle_editor": "Handoff: pass result_ref as policy_runner.attack_result (or simulation_input paths + collision_target_track).",
+    "video_retriever": "Handoff: pass result_ref verbatim as edit_planner.retrieval_result (and optionally scene_token='<tok>' from top_candidates to pick rank 2-4 using scene_memory); never retype scene_ref JSON.",
+    "attack_vehicle_editor": "Handoff: only call policy_runner (pass result_ref as attack_result) when meta.verify_valid is false/missing (unverified or stale) or meta.target_hit is true (meta.last_verify satisfies the active violation gate: PDM < pdm_threshold, integer first_violation_step >= 6, mode_match=true). If meta.verify_valid is true and meta.target_hit is false, SKIP policy_runner and directly revise attack_vehicle_editor or switch base scene.",
 }
 
 def replace_references(tool,args,references):
@@ -274,6 +299,19 @@ def format_tool_result(tool: str, result: dict, result_ref: str | None = None) -
     inner = result.get("result")
     summarized = summarize(tool, inner) if isinstance(inner, dict) else inner
     out: dict = {"status": "success", "tool": tool, "result": summarized}
+    if tool == "attack_vehicle_editor" and isinstance(result.get("meta"), dict):
+        meta_out = pick(result["meta"], (
+            "mode", "scene_rev", "verified_rev", "edit_completed", "sim_executed", "verify_valid", "target_hit", "budget_exhausted", "candidate_ready_for_t06", "deleted_tracks", "target_track", "autonomous_finished", "autonomous_timed_out", "last_verify_stale"
+        ))
+        lv = result["meta"].get("last_verify")
+        if isinstance(lv, dict):
+            meta_out["last_verify"] = pick(lv, (
+                "status", "pdm_score", "no_at_fault_collisions", "drivable_area_compliance",
+                "ego_progress", "time_to_collision_within_bound", "first_violation_step",
+                "pdm_threshold", "scene_rev", "sim_executed", "verify_valid", "early_violation", "mode_match", "triggered_failure", "gate_reasons", "error"
+            ))
+        if meta_out:
+            out["meta"] = meta_out
     if result_ref:
         out["result_ref"] = str(result_ref)
     hint = HANDOFF_HINTS.get(tool)

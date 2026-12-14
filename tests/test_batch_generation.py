@@ -275,3 +275,48 @@ def test_batch_requires_successful_agent_completion_even_with_passing_artifacts(
     assert pool.exists() == (expected == "class_1_success")
     if expected != "class_1_success":
         assert "memory write failed" in result["reason"]
+
+
+def test_scene_pool_claim_prevents_concurrent_duplicate_and_prunes_dead_pid(tmp_path):
+    import os
+    from common.scene_pool import (
+        claim_scene_token,
+        load_excluded_scene_tokens,
+        record_used_scene_token,
+        release_scene_claims,
+    )
+
+    pool = tmp_path / "used_base_scenes.json"
+    my_pid = os.getpid()
+
+    ok, reason = claim_scene_token(pool, "base_a", owner_pid=my_pid, run_id="run_a")
+    assert ok and reason is None
+
+    assert load_excluded_scene_tokens(pool, ignore_run_id="run_b") == ["base_a"]
+    assert load_excluded_scene_tokens(pool, ignore_run_id="run_a") == []
+
+    ok_b, reason_b = claim_scene_token(pool, "base_a", owner_pid=my_pid, run_id="run_b")
+    assert not ok_b and reason_b.startswith("claimed_by:") and reason_b.endswith(":run_a")
+
+    ok_a2, _ = claim_scene_token(pool, "base_b", owner_pid=my_pid, run_id="run_a")
+    assert ok_a2
+    assert load_excluded_scene_tokens(pool, ignore_run_id="run_b") == ["base_b"]
+
+    raw = json.loads(pool.read_text())
+    raw["active_claims"]["base_dead"] = {"owner_pid": 99999999, "run_id": "run_dead", "claimed_at": "2026-01-01T00:00:00Z"}
+    pool.write_text(json.dumps(raw))
+    assert "base_dead" not in load_excluded_scene_tokens(pool, ignore_run_id="run_b")
+
+    record_used_scene_token(pool, "base_b", source_token="src_1", metadata={"run_dir": "/tmp/run_a"})
+    record_used_scene_token(pool, "base_b", source_token="src_1", metadata={"run_dir": "/tmp/run_a", "round": 1})
+    final = json.loads(pool.read_text())
+    assert final["used_scene_tokens"] == ["base_b"]
+    assert "active_claims" not in final
+    assert len(final["records"]) == 1
+
+    ok_c, reason_c = claim_scene_token(pool, "base_b", owner_pid=my_pid, run_id="run_c")
+    assert not ok_c and reason_c == "already_used"
+
+    assert claim_scene_token(pool, "base_c", owner_pid=my_pid, run_id="run_c")[0]
+    assert release_scene_claims(pool, run_id="run_c") == ["base_c"]
+    assert load_excluded_scene_tokens(pool) == ["base_b"]

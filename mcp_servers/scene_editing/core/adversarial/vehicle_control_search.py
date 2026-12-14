@@ -35,6 +35,11 @@ def _control_initial_state(times, xy, yaw, size, boundary, acceptance):
     return state
 
 
+CONTROL_ACCEL_MIN_MPS2 = -4.5
+CONTROL_ACCEL_MAX_MPS2 = 2.5
+CONTROL_STEER_MAX_RAD = 0.55
+
+
 def integrate_controls(times, seed_xy, seed_yaw, dense_times, size, controls, boundary=3., acceptance=None):
     import acceptance_policy as policy
     effective = policy.resolve(acceptance)
@@ -52,7 +57,7 @@ def integrate_controls(times, seed_xy, seed_yaw, dense_times, size, controls, bo
     ca, cs = np.asarray(controls['acceleration_mps2']), np.asarray(controls['steering_rad'])
     if ct.ndim != 1 or len(ct)<2 or ca.shape!=ct.shape or cs.shape!=ct.shape or not np.isfinite(np.r_[ct,ca,cs]).all() or np.any(np.diff(ct)<=0) or ct[0]!=boundary or abs(ct[-1]-times[-1])>1e-6:
         raise ValueError('Controls need finite ordered arrays covering observation boundary to scene end')
-    if np.any(abs(cs)>.55+1e-9) or np.any(ca < -4.5-1e-9) or np.any(ca > 2.5+1e-9):
+    if np.any(abs(cs) > CONTROL_STEER_MAX_RAD + 1e-9) or np.any(ca < CONTROL_ACCEL_MIN_MPS2 - 1e-9) or np.any(ca > CONTROL_ACCEL_MAX_MPS2 + 1e-9):
         raise ValueError('Control commands exceed acceleration or steering bounds')
     for time in query:
         if time <= boundary:

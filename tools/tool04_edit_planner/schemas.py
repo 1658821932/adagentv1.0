@@ -19,6 +19,7 @@ class RetrievalContext(OutputModel):
     scene_ref: SceneReference
     match_score: float | None = Field(default=None, ge=0, le=1)
     candidate_id: NonEmptyStr | None = None
+    top_candidates: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class Input(ToolModel):
@@ -28,6 +29,10 @@ class Input(ToolModel):
     candidate_id: NonEmptyStr = Field(description="Selected candidate_id from Tool 02.")
     retrieval_result: RetrievalContext = Field(
         description="Successful video_retriever (Tool 03) result_ref path or result object."
+    )
+    scene_token: NonEmptyStr | None = Field(
+        default=None,
+        description="Optional scene_token from video_retriever.top_candidates (rank 1-4) to select a non-top-1 base scene directly using scene_memory.",
     )
     vehicle_catalog_class: VehicleClass | None = Field(
         default=None,
@@ -67,6 +72,22 @@ class Input(ToolModel):
     @property
     def candidate(self):
         return next(c for c in self.scenario_result.candidates if c.candidate_id == self.candidate_id)
+
+    @model_validator(mode="after")
+    def resolve_selected_candidate(self):
+        if self.scene_token:
+            want = self.scene_token.strip().split("-")[-1]
+            cur = self.retrieval_result.scene_ref.scene_token.strip().split("-")[-1]
+            if want != cur:
+                for cand in self.retrieval_result.top_candidates:
+                    if not isinstance(cand, dict):
+                        continue
+                    ctok = str(cand.get("scene_token") or (cand.get("scene_ref") or {}).get("scene_token") or "").strip().split("-")[-1]
+                    if ctok == want and isinstance(cand.get("scene_ref"), dict):
+                        self.retrieval_result.scene_ref = SceneReference.model_validate(cand["scene_ref"])
+                        return self
+                raise ValueError(f"scene_token {self.scene_token!r} not found in retrieval_result.top_candidates")
+        return self
 
     @property
     def scene_ref(self) -> SceneReference:

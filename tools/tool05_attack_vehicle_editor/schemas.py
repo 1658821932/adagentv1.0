@@ -14,7 +14,7 @@ from tools.contracts import InputModel, NonEmptyStr
 
 class PlacementZone(InputModel):
     center_xy: Annotated[list[float], Field(min_length=2, max_length=2)] = Field(
-        description="Rough target zone center [x_east, y_north] read from BEV E0-relative 5m grid (metres)."
+        description="Rough target zone center [x_right, y_fwd] read from Ego-Up BEV 5m grid (+y=ego forward/up, -x=ego left, +x=ego right, metres)."
     )
     radius_m: Annotated[float, Field(gt=0, le=25)] = Field(
         default=6.0,
@@ -54,6 +54,10 @@ class Input(InputModel):
     )
 
     # Autonomous Mode: let Tool 05 internal 4-tool coordinator freely combine delete_vehicles / edit_ego / add_attack_vehicle / verify_attack
+    target_failure_mode: Literal["collision", "road_departure"] | None = Field(
+        default=None,
+        description="Optional explicit target failure mode (collision / road_departure) when calling without Tool 04 attack_input_ref.",
+    )
     autonomous_goal: Annotated[str, Field(min_length=1, max_length=1600)] | None = Field(
         default=None,
         description="High-level failure reproduction goal for Tool 05 internal autonomous editor (freely combines delete_vehicles, edit_ego, add_attack_vehicle with auto pre-sim, and verify_attack).",

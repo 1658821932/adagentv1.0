@@ -9,7 +9,7 @@ from scipy.optimize import least_squares
 from ego_history import TAKEOVER_S, check_history_actors
 from ego_trajectory_edit import start_state
 from run_ego_reference import EGO_FRONT, EGO_REAR, EGO_WIDTH, ego_path_from_frames
-from vehicle_control_search import integrate_controls, wrap
+from vehicle_control_search import CONTROL_ACCEL_MAX_MPS2, CONTROL_ACCEL_MIN_MPS2, CONTROL_STEER_MAX_RAD, integrate_controls, wrap
 
 
 EGO_SIZE = (EGO_FRONT + EGO_REAR, EGO_WIDTH)
@@ -85,7 +85,7 @@ def generate(scene, frames, route, acceptance, *, controls=None):
     if v0 > maximum_speed or route.get('end_speed_mps', 0.) > maximum_speed:
         raise ValueError(f'Ego start/target speed exceeds the {maximum_speed:.2f} m/s generator limit')
     goal = np.asarray(route['end_xy_m'], dtype=float)
-    max_distance = v0 * TAKEOVER_S + .5 * min(4.5, max(4.5, acceptance['max_acceleration_mps2'])) * TAKEOVER_S**2
+    max_distance = v0 * TAKEOVER_S + .5 * min(float(acceptance['max_acceleration_mps2']), CONTROL_ACCEL_MAX_MPS2) * TAKEOVER_S**2
     required_distance = float(np.linalg.norm(goal - start_xy))
     if required_distance > max_distance + .35:
         raise ValueError(f'Ego endpoint is {required_distance:.2f}m away; at most about {max_distance:.2f}m is reachable in 1.5s')
@@ -156,7 +156,7 @@ def generate(scene, frames, route, acceptance, *, controls=None):
             return np.concatenate(residual)
 
         result = least_squares(loss, np.r_[np.full(3, accel), np.full(3, turn)],
-            bounds=([-5.5]*3 + [-.60]*3, [4.5]*3 + [.60]*3), max_nfev=40, ftol=1e-4)
+            bounds=([CONTROL_ACCEL_MIN_MPS2]*3 + [-CONTROL_STEER_MAX_RAD]*3, [CONTROL_ACCEL_MAX_MPS2]*3 + [CONTROL_STEER_MAX_RAD]*3), max_nfev=40, ftol=1e-4)
         controls = commands(result.x)
 
     positions, angles, state = simulate(controls)

@@ -17,6 +17,7 @@ from agent.config import AgentConfig
 from agent.executor import ToolExecutor
 from agent.logger import RunLogger
 import json
+import os
 from pathlib import Path
 from agent.context import extract_step_images, format_tool_result
 from agent.orchestrator import Orchestrator
@@ -24,6 +25,67 @@ from agent.session import SessionManager
 from agent.state import AgentState
 from agent.continuation import recover
 from mcp_servers.scene_editing.core.adversarial.llm_request_policy import effective_reasoning_effort
+
+
+
+def _extract_target_base_token(tool_name: str, arguments: dict) -> str | None:
+    """Extract the target base scene token before invoking edit_planner or attack_vehicle_editor."""
+    from common.scene_pool import normalize_scene_token
+
+    if not isinstance(arguments, dict):
+        return None
+    if tool_name == "edit_planner":
+        explicit_tok = normalize_scene_token(arguments.get("scene_token"))
+        if explicit_tok:
+            return explicit_tok
+        ret = arguments.get("retrieval_result")
+        if isinstance(ret, str):
+            p = Path(ret).expanduser()
+            if p.is_file():
+                try:
+                    raw = json.loads(p.read_text(encoding="utf-8"))
+                    ret = raw.get("result") if isinstance(raw.get("result"), dict) else raw
+                except (OSError, json.JSONDecodeError):
+                    ret = None
+        if isinstance(ret, dict):
+            if isinstance(ret.get("result_ref"), str) and "scene_ref" not in ret:
+                p = Path(ret["result_ref"]).expanduser()
+                if p.is_file():
+                    try:
+                        raw = json.loads(p.read_text(encoding="utf-8"))
+                        ret = raw.get("result") if isinstance(raw.get("result"), dict) else raw
+                    except (OSError, json.JSONDecodeError):
+                        ret = {}
+            elif isinstance(ret.get("result"), dict):
+                ret = ret["result"]
+            sref = ret.get("scene_ref") if isinstance(ret, dict) else None
+            if isinstance(sref, dict):
+                return normalize_scene_token(sref.get("scene_token") or sref.get("scene_id"))
+        return None
+
+    if tool_name == "attack_vehicle_editor":
+        sref = arguments.get("scene_ref")
+        if isinstance(sref, dict):
+            tok = normalize_scene_token(sref.get("scene_token") or sref.get("scene_id"))
+            if tok:
+                return tok
+        ref = arguments.get("attack_input_ref")
+        if isinstance(ref, str):
+            p = Path(ref).expanduser()
+            if p.is_file():
+                try:
+                    raw = json.loads(p.read_text(encoding="utf-8"))
+                    res = raw.get("result") if isinstance(raw.get("result"), dict) else raw
+                    if isinstance(res, dict):
+                        tok = normalize_scene_token(res.get("scene_token") or res.get("scene_id"))
+                        if tok:
+                            return tok
+                        ai = res.get("attack_input") or {}
+                        if isinstance(ai, dict) and isinstance(ai.get("scene_ref"), dict):
+                            return normalize_scene_token(ai["scene_ref"].get("scene_token") or ai["scene_ref"].get("scene_id"))
+                except (OSError, json.JSONDecodeError):
+                    pass
+    return None
 
 
 class Agent:
@@ -261,13 +323,41 @@ class Agent:
                 )
                 self.logger.save_state(self.state.to_dict())
 
+                claim_conflict = None
+                if tool_name in ("edit_planner", "attack_vehicle_editor"):
+                    from common.scene_pool import EXCLUDE_ENV_VAR, claim_scene_token
+                    _pool_path = (os.getenv(EXCLUDE_ENV_VAR) or "").strip()
+                    _target_tok = _extract_target_base_token(tool_name, arguments) if _pool_path else None
+                    if _pool_path and _target_tok:
+                        _ok_claim, _claim_reason = claim_scene_token(
+                            _pool_path, _target_tok, owner_pid=os.getpid(), run_id=self.logger.run_id
+                        )
+                        if not _ok_claim:
+                            claim_conflict = (_target_tok, _claim_reason)
+
                 try:
-                    with trace_context(agent_run_id=self.logger.run_id,
-                                       agent_log_dir=str(self.logger.run_dir.resolve()),
-                                       step=step, stage=tool_name,
-                                       parent_run_id=self.logger.run_id,
-                                       tool_call_id=f"{self.logger.run_id}:step_{step:02d}:{tool_name}"):
-                        result = self.executor.execute(tool_name, arguments)
+                    if claim_conflict is not None:
+                        _tok_c, _reason_c = claim_conflict
+                        result = {
+                            "status": "error",
+                            "tool": tool_name,
+                            "error": {
+                                "type": "base_scene_already_claimed",
+                                "scene_token": _tok_c,
+                                "reason": _reason_c,
+                                "message": (
+                                    f"Base scene {_tok_c} is unavailable ({_reason_c}) in the shared batch pool. "
+                                    f"Call video_retriever (tool03) again to retrieve a different unused base scene."
+                                ),
+                            },
+                        }
+                    else:
+                        with trace_context(agent_run_id=self.logger.run_id,
+                                           agent_log_dir=str(self.logger.run_dir.resolve()),
+                                           step=step, stage=tool_name,
+                                           parent_run_id=self.logger.run_id,
+                                           tool_call_id=f"{self.logger.run_id}:step_{step:02d}:{tool_name}"):
+                            result = self.executor.execute(tool_name, arguments)
                 except Exception as exc:
                     self.logger.log_tool_error(
                         step,
@@ -304,6 +394,28 @@ class Agent:
                     else:
                         self.state.background_jobs.pop(job_id, None)
 
+                if tool_name == "edit_planner" and isinstance(result, dict) and result.get("status") == "success":
+                    _pool_p2 = (os.getenv("ADAGENT_EXCLUDE_SCENE_TOKENS_FILE") or "").strip()
+                    if _pool_p2:
+                        from common.scene_pool import claim_scene_token as _claim_post, normalize_scene_token as _norm_tok
+                        _r_inner = result.get("result") if isinstance(result.get("result"), dict) else {}
+                        _r_sref = _r_inner.get("scene_ref") if isinstance(_r_inner.get("scene_ref"), dict) else {}
+                        _actual_tok = _norm_tok(_r_sref.get("scene_token") or _r_inner.get("scene_token"))
+                        if _actual_tok:
+                            _ok_post, _reason_post = _claim_post(
+                                _pool_p2, _actual_tok, owner_pid=os.getpid(), run_id=self.logger.run_id
+                            )
+                            if not _ok_post:
+                                result = {
+                                    "status": "error",
+                                    "tool": tool_name,
+                                    "error": {
+                                        "type": "base_scene_already_claimed",
+                                        "scene_token": _actual_tok,
+                                        "reason": _reason_post,
+                                        "message": f"Resolved base scene {_actual_tok} is unavailable ({_reason_post}); call video_retriever again.",
+                                    },
+                                }
                 result_ref = self.logger.finish_tool_call(
                     step,
                     tool_name,
@@ -366,6 +478,11 @@ class Agent:
             )
             self.logger.finalize(self.state.to_dict())
             raise
+        finally:
+            from common.scene_pool import EXCLUDE_ENV_VAR, release_scene_claims
+            _pool_path = (os.getenv(EXCLUDE_ENV_VAR) or "").strip()
+            if _pool_path:
+                release_scene_claims(_pool_path, owner_pid=os.getpid(), run_id=self.logger.run_id)
 
 
 if __name__ == "__main__":

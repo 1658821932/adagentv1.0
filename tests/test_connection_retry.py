@@ -93,3 +93,20 @@ def test_main_function_stream_retries_before_first_chunk(monkeypatch):
     client.client = NS(chat=NS(completions=NS(create=create)))
     result = client.call_functions([], [])
     assert result['finish_reason'] == 'stop' and len(calls) == 2
+
+
+def test_mid_stream_timeout_is_retried():
+    from openai import APITimeoutError
+    calls = []
+    sleeps = []
+
+    def operation():
+        calls.append(1)
+        if len(calls) == 1:
+            raise APITimeoutError(request=object())
+        return 'recovered'
+
+    assert call_with_connection_retries(
+        operation, metrics=lambda: {'chunks': 6}, sleep=sleeps.append
+    ) == 'recovered'
+    assert len(calls) == 2 and sleeps == [RETRY_DELAYS_SECONDS[0]]

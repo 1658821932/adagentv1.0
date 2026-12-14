@@ -97,7 +97,8 @@ def collect_excluded_scene_tokens(input_data: dict, agent_log_dir: str | None) -
                 excluded.add(tok)
     batch_file = os.environ.get(EXCLUDE_ENV_VAR)
     if batch_file:
-        excluded.update(load_excluded_scene_tokens(batch_file))
+        ignore_run = Path(agent_log_dir).name if agent_log_dir else None
+        excluded.update(load_excluded_scene_tokens(batch_file, ignore_run_id=ignore_run))
     return sorted(excluded)
 
 

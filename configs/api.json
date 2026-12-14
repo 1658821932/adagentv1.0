@@ -100,7 +100,7 @@
     "base_url": "https://apicz.boyuerichdata.com/v1",
     "model": "MiniMax-M4",
     "api_key_env": "MINIMAX_M4_API_KEY",
-    "timeout": 300,
+    "timeout": 120,
     "max_tokens": 65536,
     "image_tool_choice": "auto",
     "request_dialect": "openai",

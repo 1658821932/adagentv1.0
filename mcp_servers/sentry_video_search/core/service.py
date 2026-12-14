@@ -78,6 +78,8 @@ def _search_index(
     config: SearchConfig,
     *,
     source_files: list[str] | None = None,
+    source_filter: Callable[[str], bool] | None = None,
+    initial_fetch: int | None = None,
     timings: dict[str, float] | None = None,
 ) -> list[dict[str, Any]]:
     """Search the Qwen SentrySearch index, optionally restricted to source files.
@@ -105,43 +107,62 @@ def _search_index(
     if total <= 0:
         return []
 
+    target = int(config.search_results)
+    if target <= 0:
+        return []
     allowed: list[str] | None = None
-    if source_files:
-        allowed = sorted({str(Path(path).expanduser().resolve()) for path in source_files})
+    if source_files is not None:
+        allowed = sorted({str(Path(path).expanduser().resolve()) for path in source_files if str(path).strip()})
+        if not allowed:
+            return []
 
     try:
         marks["embedding_seconds"] = time.perf_counter()
         embedding = get_embedder("qwen_api").embed_query(query)
         mark("embedding_seconds")
-        kwargs: dict[str, Any] = {
+        base_kwargs: dict[str, Any] = {
             "query_embeddings": [embedding],
-            "n_results": min(config.search_results, total),
             "include": ["metadatas", "distances"],
         }
         if allowed:
             if len(allowed) == 1:
-                kwargs["where"] = {"source_file": allowed[0]}
+                base_kwargs["where"] = {"source_file": allowed[0]}
             else:
-                kwargs["where"] = {"source_file": {"$in": allowed}}
+                base_kwargs["where"] = {"source_file": {"$in": allowed}}
 
         marks["vector_query_seconds"] = time.perf_counter()
-        raw = store.collection.query(**kwargs)
-        metadatas = (raw.get("metadatas") or [[]])[0]
-        distances = (raw.get("distances") or [[]])[0]
+        fetch_n = min(max(target, int(initial_fetch or target)), total)
+        while True:
+            raw = store.collection.query(**base_kwargs, n_results=fetch_n)
+            metadatas = (raw.get("metadatas") or [[]])[0]
+            distances = (raw.get("distances") or [[]])[0]
 
-        hits: list[dict[str, Any]] = []
-        for metadata, distance in zip(metadatas, distances):
-            hits.append(
-                {
-                    "source_file": str(metadata["source_file"]),
+            best_by_source: dict[str, dict[str, Any]] = {}
+            raw_hits: list[dict[str, Any]] = []
+            for metadata, distance in zip(metadatas, distances):
+                src = str(metadata["source_file"])
+                if source_filter is not None and not source_filter(src):
+                    continue
+                item = {
+                    "source_file": src,
                     "start_time": float(metadata["start_time"]),
                     "end_time": float(metadata["end_time"]),
                     "similarity_score": 1.0 - float(distance),
                 }
-            )
-        hits.sort(key=lambda item: item["similarity_score"], reverse=True)
+                raw_hits.append(item)
+                prev = best_by_source.get(src)
+                if prev is None or item["similarity_score"] > prev["similarity_score"]:
+                    best_by_source[src] = item
+            if source_filter is not None:
+                hits = sorted(best_by_source.values(), key=lambda item: item["similarity_score"], reverse=True)
+                if len(hits) >= target or fetch_n >= total:
+                    break
+            else:
+                hits = sorted(raw_hits, key=lambda item: item["similarity_score"], reverse=True)
+                break
+            fetch_n = min(total, max(fetch_n * 2, fetch_n + target * 4))
         mark("vector_query_seconds")
-        return hits
+        return hits[:target] if source_filter is not None else hits
     finally:
         reset_embedder()
 
@@ -316,12 +337,13 @@ def search_local(
 
     try:
         stage_start = time.perf_counter()
-        index_config = replace(config, search_results=config.search_results + extra_search_results)
-        hits = _search_index(requirement, index_config, timings=timings)
-        if source_filter is not None:
-            hits = [
-                hit for hit in hits if source_filter(hit["source_file"])
-            ][:config.search_results]
+        hits = _search_index(
+            requirement,
+            config,
+            source_filter=source_filter,
+            initial_fetch=config.search_results + max(0, int(extra_search_results)),
+            timings=timings,
+        )
         timings["local_search_seconds"] = round(time.perf_counter() - stage_start, 3)
         _write_json(
             run_dir / "local_search.json",

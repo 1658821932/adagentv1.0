@@ -92,6 +92,7 @@ def _build_base_attack_input(data: Input, source_bev: Path, static_base_bev: str
         "scene_ref": data.scene_ref.model_dump(mode="json"),
         "reference_bev_image": str(source_bev),
         "static_base_bev_image": str(static_base_bev),
+        "target_failure_mode": str(data.scenario_result.failure_context.outcome),
     }
 
 

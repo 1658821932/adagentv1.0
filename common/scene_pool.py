@@ -1,15 +1,21 @@
 """Audit edited policy rollouts and exclude verified base scenes from batch retrieval."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 import json
 import math
 import os
 from pathlib import Path
+import socket
 from typing import Any
+import uuid
 
 EXCLUDE_ENV_VAR = "ADAGENT_EXCLUDE_SCENE_TOKENS_FILE"
 PDM_THRESHOLD_ENV_VAR = "ADAGENT_PDM_FAILURE_THRESHOLD"
+CLAIM_TTL_ENV_VAR = "ADAGENT_SCENE_CLAIM_TTL_S"
 DEFAULT_PDM_FAILURE_THRESHOLD = 0.5
+DEFAULT_CLAIM_TTL_S = 3600.0
 
 
 def get_pdm_failure_threshold(override: float | None = None) -> float:
@@ -30,39 +36,358 @@ def get_pdm_failure_threshold(override: float | None = None) -> float:
     return DEFAULT_PDM_FAILURE_THRESHOLD
 
 
+def get_claim_ttl_seconds(override: float | None = None) -> float:
+    if override is not None:
+        val = float(override)
+        if val <= 0:
+            raise ValueError(f"ttl_s must be > 0, got {val}")
+        return val
+    raw = (os.getenv(CLAIM_TTL_ENV_VAR) or "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_CLAIM_TTL_S
+
+
 def normalize_scene_token(value: Any) -> str | None:
-    if not isinstance(value, str):
+    if value is None:
         return None
-    text = value.strip()
+    text = str(value).strip()
     if not text:
         return None
     return text.split("-")[-1]
 
 
-def load_excluded_scene_tokens(path: str | Path | None) -> list[str]:
+def _current_host() -> str:
+    return socket.gethostname()
+
+
+def _pid_start_ticks(pid: Any) -> int | None:
+    """Read Linux /proc/<pid>/stat starttime (field 22) to detect PID reuse on the same host."""
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    stat_path = Path(f"/proc/{pid}/stat")
+    if not stat_path.is_file():
+        return None
+    try:
+        raw = stat_path.read_text(encoding="utf-8")
+        rparen = raw.rfind(")")
+        if rparen < 0:
+            return None
+        fields = raw[rparen + 2 :].split()
+        # Field 22 in /proc/pid/stat is index 19 after comm ')' (fields[0] is field 3 'state')
+        return int(fields[19]) if len(fields) > 19 else None
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _pid_alive(pid: Any, expected_start_ticks: int | None = None) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    if expected_start_ticks is not None:
+        cur_ticks = _pid_start_ticks(pid)
+        if cur_ticks is not None and cur_ticks != expected_start_ticks:
+            return False
+    return True
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip())
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
+def _is_claim_live(info: dict[str, Any], *, now: datetime | None = None, local_host: str | None = None) -> bool:
+    if not isinstance(info, dict):
+        return False
+    now_dt = now or datetime.now(timezone.utc)
+    expires_at = _parse_iso_utc(info.get("expires_at"))
+    if expires_at is not None and now_dt >= expires_at:
+        return False
+    claim_host = str(info.get("host") or "").strip()
+    cur_host = local_host or _current_host()
+    if claim_host and claim_host != cur_host:
+        # Foreign host on shared filesystem: NEVER probe foreign PID with local os.kill; rely on expires_at TTL.
+        if expires_at is None:
+            # Legacy foreign claim without expires_at: bound by claimed_at + default TTL
+            claimed_at = _parse_iso_utc(info.get("claimed_at"))
+            if claimed_at is not None and (now_dt - claimed_at).total_seconds() >= get_claim_ttl_seconds():
+                return False
+        return True
+    return _pid_alive(info.get("owner_pid"), expected_start_ticks=info.get("pid_start_ticks"))
+
+
+def _prune_dead_claims(
+    claims: dict[str, Any],
+    *,
+    now: datetime | None = None,
+    local_host: str | None = None,
+) -> dict[str, dict[str, Any]]:
+    live: dict[str, dict[str, Any]] = {}
+    if not isinstance(claims, dict):
+        return live
+    now_dt = now or datetime.now(timezone.utc)
+    cur_host = local_host or _current_host()
+    for raw_tok, info in claims.items():
+        tok = normalize_scene_token(raw_tok)
+        if not tok or not isinstance(info, dict):
+            continue
+        if _is_claim_live(info, now=now_dt, local_host=cur_host):
+            live[tok] = dict(info)
+    return live
+
+
+def _same_claim_owner(
+    info: dict[str, Any],
+    *,
+    owner_pid: int | None = None,
+    run_id: str | None = None,
+    host: str | None = None,
+    lease_id: str | None = None,
+) -> bool:
+    if not isinstance(info, dict):
+        return False
+    if lease_id and info.get("lease_id"):
+        return str(info.get("lease_id")) == str(lease_id)
+    req_host = host or _current_host()
+    claim_host = str(info.get("host") or "").strip()
+    if claim_host and claim_host != req_host:
+        return False
+    if run_id:
+        if str(info.get("run_id") or "") != str(run_id):
+            return False
+        if owner_pid is not None and info.get("owner_pid") is not None and int(info["owner_pid"]) != int(owner_pid):
+            return False
+        return True
+    if owner_pid is not None:
+        if info.get("owner_pid") != int(owner_pid):
+            return False
+        if info.get("pid_start_ticks") is not None:
+            cur_ticks = _pid_start_ticks(int(owner_pid))
+            if cur_ticks is not None and cur_ticks != info.get("pid_start_ticks"):
+                return False
+        return True
+    return False
+
+
+@contextmanager
+def _pool_lock(file_path: Path, *, shared: bool = False):
+    """Acquire an advisory POSIX flock on the pool lockfile; ALWAYS fail closed on locking errors."""
+    import fcntl
+
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = file_path.with_name(file_path.name + ".lock")
+    lock_fd = None
+    try:
+        lock_fd = open(lock_path, "a+", encoding="utf-8")
+        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+    except OSError as exc:
+        if lock_fd is not None:
+            try:
+                lock_fd.close()
+            except OSError:
+                pass
+        raise RuntimeError(f"Failed to acquire scene pool lock {lock_path}: {exc}") from exc
+    try:
+        yield
+    finally:
+        try:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_fd.close()
+
+
+def _read_pool_state_unlocked(file_path: Path) -> tuple[set[str], list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    used: set[str] = set()
+    records: list[dict[str, Any]] = []
+    claims: dict[str, dict[str, Any]] = {}
+    if not file_path.is_file():
+        return used, records, claims
+    raw = file_path.read_text(encoding="utf-8").strip()
+    if not raw:
+        return used, records, claims
+    is_json_file = file_path.suffix.lower() == ".json" or raw.startswith(("{", "["))
+    if is_json_file:
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Corrupt scene pool JSON in {file_path}: {exc}") from exc
+        if isinstance(parsed, list):
+            for item in parsed:
+                if (tok := normalize_scene_token(item)):
+                    used.add(tok)
+        elif isinstance(parsed, dict):
+            for key in ("used_scene_tokens", "exclude_scene_tokens", "excluded_scene_tokens", "tokens"):
+                val = parsed.get(key)
+                if isinstance(val, list):
+                    for item in val:
+                        if (tok := normalize_scene_token(item)):
+                            used.add(tok)
+                    break
+            if isinstance(parsed.get("records"), list):
+                records = list(parsed["records"])
+            claims = _prune_dead_claims(parsed.get("active_claims") or {})
+        else:
+            raise ValueError(f"Unexpected JSON root type in scene pool {file_path}: {type(parsed).__name__}")
+        return used, records, claims
+
+    for line in raw.splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            if (tok := normalize_scene_token(line)):
+                used.add(tok)
+    return used, records, claims
+
+
+def _write_pool_state_unlocked(
+    file_path: Path,
+    used: set[str],
+    records: list[dict[str, Any]],
+    claims: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "used_scene_tokens": sorted(used),
+        "records": records,
+    }
+    if claims:
+        payload["active_claims"] = claims
+    tmp = file_path.with_name(f"{file_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, file_path)
+    return payload
+
+
+def load_excluded_scene_tokens(
+    path: str | Path | None,
+    *,
+    ignore_run_id: str | None = None,
+    ignore_owner_pid: int | None = None,
+    ignore_host: str | None = None,
+) -> list[str]:
     if not path:
         return []
     file_path = Path(path).resolve()
     if not file_path.is_file():
         return []
-    raw = file_path.read_text(encoding="utf-8").strip()
-    if not raw:
+    with _pool_lock(file_path, shared=True):
+        used, _, claims = _read_pool_state_unlocked(file_path)
+    excluded = set(used)
+    for tok, info in claims.items():
+        if (ignore_run_id or ignore_owner_pid is not None) and _same_claim_owner(
+            info, owner_pid=ignore_owner_pid, run_id=ignore_run_id, host=ignore_host
+        ):
+            continue
+        excluded.add(tok)
+    return sorted(excluded)
+
+
+def claim_scene_token(
+    path: str | Path,
+    scene_token: str,
+    *,
+    owner_pid: int,
+    run_id: str,
+    host: str | None = None,
+    ttl_s: float | None = None,
+) -> tuple[bool, str | None]:
+    """Atomically claim or renew a base scene token lease for an active worker."""
+    token = normalize_scene_token(scene_token)
+    if not token:
+        raise ValueError("scene_token must be a non-empty string")
+    file_path = Path(path).resolve()
+    claim_host = host or _current_host()
+    eff_ttl = get_claim_ttl_seconds(ttl_s)
+    now_dt = datetime.now(timezone.utc)
+    expires_dt = now_dt + timedelta(seconds=eff_ttl)
+    start_ticks = _pid_start_ticks(int(owner_pid)) if claim_host == _current_host() else None
+    with _pool_lock(file_path):
+        used, records, claims = _read_pool_state_unlocked(file_path)
+        if token in used:
+            return False, "already_used"
+        existing = claims.get(token)
+        lease_id = uuid.uuid4().hex
+        if existing is not None:
+            if not _same_claim_owner(existing, owner_pid=owner_pid, run_id=run_id, host=claim_host):
+                holder_host = existing.get("host") or "unknown"
+                holder_run = existing.get("run_id") or f"pid={existing.get('owner_pid')}"
+                return False, f"claimed_by:{holder_host}:{holder_run}"
+            # Same owner renewing existing lease
+            lease_id = str(existing.get("lease_id") or lease_id)
+        # Release any prior claim held by this exact same (host, run_id) when switching base scenes.
+        for prev_tok in [
+            t for t, info in claims.items()
+            if t != token and _same_claim_owner(info, owner_pid=owner_pid, run_id=run_id, host=claim_host)
+        ]:
+            claims.pop(prev_tok, None)
+        claims[token] = {
+            "host": claim_host,
+            "owner_pid": int(owner_pid),
+            "pid_start_ticks": start_ticks,
+            "run_id": str(run_id),
+            "lease_id": lease_id,
+            "claimed_at": now_dt.isoformat(),
+            "expires_at": expires_dt.isoformat(),
+        }
+        _write_pool_state_unlocked(file_path, used, records, claims)
+        return True, None
+
+
+def renew_scene_claim(
+    path: str | Path,
+    scene_token: str,
+    *,
+    owner_pid: int,
+    run_id: str,
+    host: str | None = None,
+    ttl_s: float | None = None,
+) -> tuple[bool, str | None]:
+    """Extend an active claim's expires_at TTL if still held by the same owner."""
+    return claim_scene_token(path, scene_token, owner_pid=owner_pid, run_id=run_id, host=host, ttl_s=ttl_s)
+
+
+def release_scene_claims(
+    path: str | Path | None,
+    *,
+    owner_pid: int | None = None,
+    run_id: str | None = None,
+    host: str | None = None,
+    lease_id: str | None = None,
+) -> list[str]:
+    """Atomically release active base-scene claims owned strictly by this caller (host + run_id / lease_id / pid)."""
+    if not path:
         return []
-    tokens: list[Any] = []
-    try:
-        parsed = json.loads(raw)
-        if isinstance(parsed, list):
-            tokens = parsed
-        elif isinstance(parsed, dict):
-            for key in ("used_scene_tokens", "exclude_scene_tokens", "excluded_scene_tokens", "tokens"):
-                val = parsed.get(key)
-                if isinstance(val, list):
-                    tokens = val
-                    break
-    except json.JSONDecodeError:
-        tokens = [line.strip() for line in raw.splitlines() if line.strip() and not line.strip().startswith("#")]
-    normalized = {tok for item in tokens if (tok := normalize_scene_token(item))}
-    return sorted(normalized)
+    file_path = Path(path).resolve()
+    if not file_path.is_file():
+        return []
+    if owner_pid is None and not run_id and not lease_id:
+        return []
+    req_host = host or _current_host()
+    with _pool_lock(file_path):
+        used, records, claims = _read_pool_state_unlocked(file_path)
+        released: list[str] = []
+        for tok in list(claims.keys()):
+            info = claims[tok]
+            if _same_claim_owner(info, owner_pid=owner_pid, run_id=run_id, host=req_host, lease_id=lease_id):
+                claims.pop(tok, None)
+                released.append(tok)
+        _write_pool_state_unlocked(file_path, used, records, claims)
+        return sorted(released)
 
 
 def record_used_scene_token(
@@ -71,58 +396,106 @@ def record_used_scene_token(
     *,
     source_token: str | None = None,
     metadata: dict[str, Any] | None = None,
+    owner_pid: int | None = None,
+    run_id: str | None = None,
+    host: str | None = None,
+    expected_lease_id: str | None = None,
+    require_claim: bool = False,
+    force: bool = False,
 ) -> list[str]:
-    """Atomically record a successfully used base scene token into the batch exclusion file."""
     token = normalize_scene_token(scene_token)
     if not token:
         raise ValueError("scene_token must be a non-empty string")
     file_path = Path(path).resolve()
-    file_path.parent.mkdir(parents=True, exist_ok=True)
-
-    lock_path = file_path.with_name(file_path.name + ".lock")
-    lock_fd = None
-    try:
-        try:
-            import fcntl
-            lock_fd = open(lock_path, "a+", encoding="utf-8")
-            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
-        except OSError:
-            lock_fd = None
-
-        existing_tokens = set(load_excluded_scene_tokens(file_path))
-        records: list[dict[str, Any]] = []
-        if file_path.is_file():
-            try:
-                parsed = json.loads(file_path.read_text(encoding="utf-8"))
-                if isinstance(parsed, dict) and isinstance(parsed.get("records"), list):
-                    records = list(parsed["records"])
-            except json.JSONDecodeError:
-                pass
-
-        existing_tokens.add(token)
+    req_host = host or _current_host()
+    eff_run_id = run_id
+    if not eff_run_id and isinstance(metadata, dict) and metadata.get("run_dir"):
+        eff_run_id = Path(str(metadata["run_dir"])).name
+    run_dir_str = str(metadata.get("run_dir")) if (isinstance(metadata, dict) and metadata.get("run_dir")) else None
+    with _pool_lock(file_path):
+        used, records, claims = _read_pool_state_unlocked(file_path)
+        existing_claim = claims.get(token)
+        if not force:
+            if expected_lease_id is not None:
+                if existing_claim is None or str(existing_claim.get("lease_id") or "") != str(expected_lease_id):
+                    raise RuntimeError(
+                        f"Cannot record scene {token} as used: lease {expected_lease_id!r} expired, missing, or taken over"
+                    )
+            elif existing_claim is not None:
+                same = _same_claim_owner(
+                    existing_claim, owner_pid=owner_pid, run_id=eff_run_id, host=req_host
+                )
+                if not same:
+                    holder_host = existing_claim.get("host") or "unknown"
+                    holder_run = existing_claim.get("run_id") or f"pid={existing_claim.get('owner_pid')}"
+                    raise RuntimeError(
+                        f"Cannot record scene {token} as used: actively claimed by another live owner ({holder_host}:{holder_run})"
+                    )
+            elif require_claim:
+                raise RuntimeError(
+                    f"Cannot record scene {token} as used: active claim missing or expired"
+                )
+            # Prevent expired/stale owner from double-committing a scene already committed by another run/source!
+            if token in used:
+                prior_recs = [r for r in records if normalize_scene_token(r.get("scene_token")) == token]
+                same_existing = False
+                for pr in prior_recs:
+                    pr_run_dir = str(pr.get("run_dir") or "")
+                    pr_run_id = str(pr.get("run_id") or "")
+                    pr_src = str(pr.get("source_token") or "")
+                    if run_dir_str and pr_run_dir:
+                        if pr_run_dir == run_dir_str:
+                            same_existing = True
+                            break
+                        continue
+                    if eff_run_id and pr_run_id:
+                        if pr_run_id == str(eff_run_id):
+                            same_existing = True
+                            break
+                        continue
+                    if source_token and pr_src:
+                        if pr_src == str(source_token):
+                            same_existing = True
+                            break
+                        continue
+                    if not run_dir_str and not eff_run_id and not source_token and not pr_run_dir and not pr_run_id and not pr_src:
+                        same_existing = True
+                        break
+                if prior_recs and not same_existing:
+                    holder = (
+                        prior_recs[-1].get("run_dir")
+                        or prior_recs[-1].get("run_id")
+                        or prior_recs[-1].get("source_token")
+                        or "another run"
+                    )
+                    raise RuntimeError(
+                        f"Cannot record scene {token} as used: already committed by {holder}"
+                    )
+        used.add(token)
+        claims.pop(token, None)
         entry: dict[str, Any] = {"scene_token": token}
         if source_token:
             entry["source_token"] = str(source_token)
+        if eff_run_id:
+            entry["run_id"] = str(eff_run_id)
+        if host:
+            entry["host"] = str(host)
         if metadata:
             entry.update(metadata)
-        records.append(entry)
-
-        payload = {
-            "used_scene_tokens": sorted(existing_tokens),
-            "records": records,
-        }
-        tmp = file_path.with_name(f"{file_path.name}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, file_path)
+        run_dir = entry.get("run_dir")
+        updated = False
+        if run_dir:
+            for idx, prev in enumerate(records):
+                if prev.get("scene_token") == token and prev.get("run_dir") == run_dir:
+                    merged = dict(prev)
+                    merged.update(entry)
+                    records[idx] = merged
+                    updated = True
+                    break
+        if not updated:
+            records.append(entry)
+        payload = _write_pool_state_unlocked(file_path, used, records, claims)
         return payload["used_scene_tokens"]
-    finally:
-        if lock_fd is not None:
-            try:
-                import fcntl
-                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
-            except OSError:
-                pass
-            lock_fd.close()
 
 
 def _extract_pdm_metrics(res: dict) -> dict:
@@ -185,6 +558,86 @@ def _finite_number(value: Any) -> bool:
     return type(value) in (int, float) and math.isfinite(value)
 
 
+def evaluate_violation_gate(
+    res_or_metrics: dict[str, Any] | None = None,
+    *,
+    score: Any = None,
+    nc: Any = None,
+    dac: Any = None,
+    fvs: Any = None,
+    target_failure_mode: str | None = None,
+    threshold: float | None = None,
+    min_violation_step: int = 6,
+) -> dict[str, Any]:
+    """Single canonical safety-violation gate shared identically by Tool 05 and Tool 06."""
+    eff_threshold = get_pdm_failure_threshold(threshold)
+    sub = _extract_pdm_metrics(res_or_metrics) if isinstance(res_or_metrics, dict) else {}
+    if score is None:
+        score = sub.get("score")
+    if nc is None:
+        nc = sub.get("no_at_fault_collisions")
+    if dac is None:
+        dac = sub.get("drivable_area_compliance")
+    if fvs is None:
+        fvs = sub.get("first_violation_step")
+
+    failures: list[str] = []
+    if not _finite_number(score) or not 0.0 <= float(score) <= 1.0:
+        failures.append("PDM score must be a finite number between 0 and 1")
+    elif float(score) >= eff_threshold:
+        failures.append(f"PDM score {float(score):.4f} >= threshold {eff_threshold}")
+
+    if nc is not None and (not _finite_number(nc) or not 0.0 <= float(nc) <= 1.0):
+        failures.append(f"no_at_fault_collisions must be a finite number between 0 and 1 (got {nc!r})")
+    if dac is not None and (not _finite_number(dac) or not 0.0 <= float(dac) <= 1.0):
+        failures.append(f"drivable_area_compliance must be a finite number between 0 and 1 (got {dac!r})")
+
+    fvs_is_int = bool(_finite_number(fvs) and float(fvs).is_integer())
+    early_violation = bool(fvs_is_int and float(fvs) < float(min_violation_step))
+    if not fvs_is_int:
+        failures.append(f"first_violation_step must be a finite integer (no real safety violation; NC={nc}, DAC={dac})")
+    elif float(fvs) < float(min_violation_step):
+        failures.append(f"early violation at step {float(fvs):.1f} < {min_violation_step} (must be >= {min_violation_step})")
+
+    mode = str(target_failure_mode or "").strip().lower()
+    if "collision" in mode:
+        mode_match = bool(_finite_number(nc) and 0.0 <= float(nc) < 1.0)
+        if not mode_match:
+            failures.append(
+                f"failure-mode mismatch: source is collision (requires NC < 1.0), but rollout has NC={nc}, DAC={dac}"
+            )
+    elif any(w in mode for w in ("road_departure", "offroad", "drivable", "departure")):
+        mode_match = bool(_finite_number(dac) and 0.0 <= float(dac) < 1.0)
+        if not mode_match:
+            failures.append(
+                f"failure-mode mismatch: source is road_departure (requires DAC < 1.0), but rollout has NC={nc}, DAC={dac}"
+            )
+    else:
+        mode_match = False
+        failures.append(f"missing or unsupported source failure type: {mode!r}")
+
+    metrics_valid = bool(
+        _finite_number(score) and 0.0 <= float(score) <= 1.0
+        and _finite_number(nc) and 0.0 <= float(nc) <= 1.0
+        and _finite_number(dac) and 0.0 <= float(dac) <= 1.0
+    )
+    return {
+        "pdm_score": score,
+        "no_at_fault_collisions": nc,
+        "drivable_area_compliance": dac,
+        "ego_progress": sub.get("ego_progress"),
+        "time_to_collision_within_bound": sub.get("time_to_collision_within_bound"),
+        "first_violation_step": fvs,
+        "pdm_threshold": eff_threshold,
+        "target_failure_mode": mode or None,
+        "metrics_valid": metrics_valid,
+        "early_violation": early_violation,
+        "mode_match": mode_match,
+        "triggered_failure": bool(metrics_valid and len(failures) == 0),
+        "reasons": failures,
+    }
+
+
 def audit_tool06_result(
     res: dict,
     *,
@@ -193,40 +646,22 @@ def audit_tool06_result(
     threshold: float,
     min_violation_step: int = 6,
 ) -> tuple[bool, list[str], dict]:
-    """Strict hard-gate audit for a single Tool 06 policy_runner result."""
+    """Strict hard-gate audit for a single Tool 06 policy_runner result (extends evaluate_violation_gate)."""
     sub = _extract_pdm_metrics(res)
-    score = sub.get("score")
-    nc = sub.get("no_at_fault_collisions")
-    dac = sub.get("drivable_area_compliance")
-    fvs = sub.get("first_violation_step")
+    gate = evaluate_violation_gate(
+        res,
+        target_failure_mode=src_outcome,
+        threshold=threshold,
+        min_violation_step=min_violation_step,
+    )
+    score = gate["pdm_score"]
+    nc = gate["no_at_fault_collisions"]
+    dac = gate["drivable_area_compliance"]
+    fvs = gate["first_violation_step"]
     rep = res.get("rlft_data_report") or {}
     sim_v0 = _read_sim_ego_v0(res)
 
-    failures: list[str] = []
-    if not _finite_number(score) or not 0 <= score <= 1:
-        failures.append("PDM score must be a finite number between 0 and 1")
-    elif float(score) >= threshold:
-        failures.append(f"PDM score {float(score):.4f} >= threshold {threshold}")
-
-    if not _finite_number(fvs) or int(fvs) != fvs:
-        failures.append(f"first_violation_step must be a finite integer (no real safety violation; NC={nc}, DAC={dac})")
-    elif float(fvs) < min_violation_step:
-        failures.append(f"early violation at step {float(fvs):.1f} < {min_violation_step} (must be >= {min_violation_step})")
-
-    # Hard failure-mode fidelity check
-    if "collision" in src_outcome:
-        if not (_finite_number(nc) and 0 <= nc < 1):
-            failures.append(
-                f"failure-mode mismatch: source is collision (requires NC < 1.0), but rollout has NC={nc}, DAC={dac}"
-            )
-    elif any(w in src_outcome for w in ("road_departure", "offroad", "drivable", "departure")):
-        if not (_finite_number(dac) and 0 <= dac < 1):
-            failures.append(
-                f"failure-mode mismatch: source is road_departure (requires DAC < 1.0), but rollout has NC={nc}, DAC={dac}"
-            )
-
-    else:
-        failures.append(f"missing or unsupported source failure type: {src_outcome!r}")
+    failures: list[str] = list(gate["reasons"])
 
     eligible = rep.get("eligible_scene_count") if isinstance(rep, dict) else None
     if not isinstance(rep, dict) or rep.get("status") != "ready" or type(eligible) is not int or eligible < 1:

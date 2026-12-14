@@ -279,3 +279,113 @@ def check_drivable_area_official(times, xy, yaw, official, front=EGO_FRONT, rear
         'map_source': 'official nuPlan DB (WorldEngine PDMDrivableMap export)',
         'map_meta': official.meta,
     }
+
+
+def _closest_segment_tangents(ln: np.ndarray, px: float, py: float, tie_tol_m: float = 1e-3) -> list[np.ndarray]:
+    """Return unit directed tangent vector(s) of the closest polyline segment(s) to (px, py) by Euclidean projection."""
+    seg_a = ln[:-1]
+    seg_b = ln[1:]
+    ab = seg_b - seg_a
+    ab_len2 = np.sum(ab * ab, axis=1)
+    valid = ab_len2 > 1e-12
+    if not np.any(valid):
+        return []
+    seg_a = seg_a[valid]
+    ab = ab[valid]
+    ab_len2 = ab_len2[valid]
+    ap = np.array([px, py], dtype=float) - seg_a
+    t = np.clip(np.sum(ap * ab, axis=1) / ab_len2, 0.0, 1.0)
+    proj = seg_a + t[:, None] * ab
+    d2 = np.sum((proj - np.array([px, py], dtype=float)) ** 2, axis=1)
+    min_d = float(np.sqrt(np.min(d2)))
+    near = np.flatnonzero(np.sqrt(d2) <= min_d + float(tie_tol_m))
+    norms = np.sqrt(ab_len2[near])
+    return [ab[idx] / norms[k] for k, idx in enumerate(near)]
+
+
+def check_driving_direction(times, xy, yaw, map_features, yaw0=0.0, *, min_cos=0.0, sample_count=None):
+    """Verify ego heading does not oppose all containing directed drivable lanes.
+
+    - Uses the exact same translate-then-R(yaw0) convention as load_road_geometry().
+    - Evaluates ALL trajectory samples by default (sample_count=None) to prevent sparse-sampling misses.
+    - Uses boundary-inclusive polygon covers() and Euclidean segment-projection local tangents (avoiding chord distortion on curves).
+    - Distinguishes status='passed' vs 'failed' vs 'insufficient_evidence' (when no directed lanes cover any sample).
+    """
+    features = _as_json(map_features) if map_features is not None else {}
+    rot = np.array([[np.cos(yaw0), -np.sin(yaw0)], [np.sin(yaw0), np.cos(yaw0)]], dtype=float)
+    lanes_local = []
+    for feat in (features.values() if isinstance(features, dict) else ()):
+        if not isinstance(feat, dict) or feat.get('type') not in DRIVABLE_LANE_TYPES:
+            continue
+        poly_pts = feat.get('polygon')
+        line_pts = feat.get('polyline')
+        if not poly_pts or len(poly_pts) < 3 or not line_pts or len(line_pts) < 2:
+            continue
+        pl = np.asarray(poly_pts, dtype=float)[:, :2] @ rot
+        ln = np.asarray(line_pts, dtype=float)[:, :2] @ rot
+        if not (np.isfinite(pl).all() and np.isfinite(ln).all()):
+            continue
+        shp = Polygon(pl)
+        if not shp.is_valid:
+            shp = shp.buffer(0)
+        if shp.is_empty:
+            continue
+        lanes_local.append((prep(shp), ln))
+
+    times = np.asarray(times, dtype=float)
+    xy = np.asarray(xy, dtype=float)
+    yaw = np.asarray(yaw, dtype=float)
+    violations = []
+    worst_cos = None
+    matched_samples = 0
+    unmatched_samples = 0
+    n_total = int(len(times))
+    if n_total > 0:
+        if sample_count is None:
+            indices = np.arange(n_total, dtype=int)
+        else:
+            n_check = min(n_total, max(1, int(sample_count)))
+            indices = np.unique(np.linspace(0, n_total - 1, n_check, dtype=int))
+        for ci in indices:
+            px, py = float(xy[ci, 0]), float(xy[ci, 1])
+            ey = float(yaw[ci])
+            ex_d, ey_d = float(np.cos(ey)), float(np.sin(ey))
+            pt = Point(px, py)
+            dots = []
+            for pshp, ln in lanes_local:
+                if not pshp.covers(pt):
+                    continue
+                for tang in _closest_segment_tangents(ln, px, py):
+                    dots.append(float(ex_d * tang[0] + ey_d * tang[1]))
+            if dots:
+                matched_samples += 1
+                best_dot = max(dots)
+                worst_cos = best_dot if worst_cos is None else min(worst_cos, best_dot)
+                if best_dot < float(min_cos):
+                    ang_deg = float(np.degrees(np.arccos(np.clip(best_dot, -1.0, 1.0))))
+                    violations.append({
+                        'time_s': float(times[ci]),
+                        'frame': int(ci),
+                        'x': px,
+                        'y': py,
+                        'max_cos': float(best_dot),
+                        'angle_deg': ang_deg,
+                    })
+            else:
+                unmatched_samples += 1
+    if violations:
+        status = 'failed'
+    elif matched_samples > 0:
+        status = 'passed'
+    else:
+        status = 'insufficient_evidence'
+    return {
+        'passed': not violations,
+        'status': status,
+        'violations': violations,
+        'worst_cos': float(worst_cos) if worst_cos is not None else None,
+        'matched_samples': matched_samples,
+        'unmatched_samples': unmatched_samples,
+        'n_samples': matched_samples + unmatched_samples,
+        'n_lanes': len(lanes_local),
+    }

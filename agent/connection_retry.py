@@ -29,8 +29,10 @@ def call_with_connection_retries(operation, *, metrics=None, sleep=None, notify=
             dropped = _is_dropped_stream(error)
             if not (dropped or isinstance(error, retryable_errors)):
                 raise
+            stalled_timeout = isinstance(error, APITimeoutError) if retryable_errors else False
             chunks = metrics().get('chunks', 0) if metrics is not None else 0
-            if (not dropped and chunks) or attempt == max_retries:
+            # Bound mid-stream stalled timeout retries to at most 1 attempt to recover single socket hangs without burning full retry budget
+            if (chunks and not dropped and (not stalled_timeout or attempt >= 1)) or attempt == max_retries:
                 raise
             delays = (UPSTREAM_RETRY_DELAYS_SECONDS if (isinstance(error, upstream_errors) or dropped)
                       else RETRY_DELAYS_SECONDS)

@@ -491,6 +491,8 @@ def render_scene_bev(
     e0_radius_m: float | None = None,
     other_max_frames: int | None = None,
     ego_up: bool = True,
+    ego_zone: dict | None = None,
+    attack_zone: dict | None = None,
 ):
     """Unified BEV renderer for both Tool 01 (simulation) and Tool 04 (real dataset)."""
     try:
@@ -498,7 +500,7 @@ def render_scene_bev(
         from matplotlib.backends.backend_agg import FigureCanvasAgg
         from matplotlib.figure import Figure
         from matplotlib.lines import Line2D
-        from matplotlib.patches import FancyArrowPatch, Patch, Polygon as PlotPolygon
+        from matplotlib.patches import Circle, FancyArrowPatch, Patch, Polygon as PlotPolygon
         from pyproj import Transformer
     except ImportError as error:
         raise FactsError(f"BEV rendering requires GIS/matplotlib: {type(error).__name__}") from None
@@ -741,7 +743,7 @@ def render_scene_bev(
                     offroad_side = "front_curb_or_road_end" if all(c.startswith("F") for c in offroad_corners) else "both_sides_offroad"
                 _is_outside = not _da_union.contains(_v_poly)
                 if _is_outside:
-                    _vpt = _Pt(_vc[0], _vc[1]).buffer(10.0)
+                    _vpt = _Pt(float(_vc_m[0]), float(_vc_m[1])).buffer(10.0)
                     _curb = _da_union.boundary.intersection(_vpt)
                     if not _curb.is_empty:
                         _geoms = [g for g in (list(_curb.geoms) if hasattr(_curb, "geoms") else [_curb]) if hasattr(g, "xy")]
@@ -1057,6 +1059,20 @@ def render_scene_bev(
         handles.append(Line2D([0], [0], color="#00acc1", linewidth=2.6, label="Placeable lane centerlines (->)"))
     elif drew_lane_centerlines:
         handles.append(Line2D([0], [0], color="#00acc1", linewidth=2.0, label="Lane centerlines (->)"))
+    if ego_zone is not None and isinstance(ego_zone.get("center_xy"), (list, tuple)) and len(ego_zone["center_xy"]) >= 2:
+        _cx, _cy = ox_m + float(ego_zone["center_xy"][0]), oy_m + float(ego_zone["center_xy"][1])
+        _r = float(ego_zone.get("radius_m", 6.0))
+        axis.add_patch(Circle((_cx, _cy), _r, facecolor="#facc15", edgecolor="#ca8a04", linestyle="--", linewidth=2.4, alpha=0.22, zorder=15))
+        axis.add_patch(Circle((_cx, _cy), _r, facecolor="none", edgecolor="#ca8a04", linestyle="--", linewidth=2.4, alpha=0.92, zorder=16))
+        axis.text(_cx, _cy + _r + 1.0, f"EGO zone (r={_r:.0f}m)", color="#854d0e", fontsize=9, fontweight="bold", ha="center", zorder=17,
+                  bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="#ca8a04", alpha=0.88))
+    if attack_zone is not None and isinstance(attack_zone.get("center_xy"), (list, tuple)) and len(attack_zone["center_xy"]) >= 2:
+        _cx, _cy = ox_m + float(attack_zone["center_xy"][0]), oy_m + float(attack_zone["center_xy"][1])
+        _r = float(attack_zone.get("radius_m", 6.0))
+        axis.add_patch(Circle((_cx, _cy), _r, facecolor="#9333ea", edgecolor="#7e22ce", linestyle="--", linewidth=2.4, alpha=0.20, zorder=15))
+        axis.add_patch(Circle((_cx, _cy), _r, facecolor="none", edgecolor="#7e22ce", linestyle="--", linewidth=2.4, alpha=0.92, zorder=16))
+        axis.text(_cx, _cy + _r + 1.0, f"Attack zone (r={_r:.0f}m)", color="#581c87", fontsize=9, fontweight="bold", ha="center", zorder=17,
+                  bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="#7e22ce", alpha=0.88))
     axis.legend(handles=handles, loc="upper left", fontsize=7.0, framealpha=0.9)
     axis.set_title(title or f"BEV OVERVIEW E0..E{end_frame} (0..{frame_times[end_frame]:.1f}s): {len(nearby)} vehicles")
     figure.tight_layout()
@@ -1174,6 +1190,9 @@ def main():
     parser.add_argument("--e0-radius-m", type=float, default=None, help="Center BEV square on E0 with +/- radius meters.")
     parser.add_argument("--other-max-frames", type=int, default=None, help="Draw only first K frames (e.g. 4 for 0-1.5s) of surrounding vehicles.")
     parser.add_argument("--violation-step", type=int, default=None, help="Optional violation frame index to highlight in purple.")
+    parser.add_argument("--ego-zone-json", default=None, help="Optional JSON object {center_xy:[x_right,y_fwd], radius_m} to draw EGO zone natively.")
+    parser.add_argument("--attack-zone-json", default=None, help="Optional JSON object {center_xy:[x_right,y_fwd], radius_m} to draw Attack zone natively.")
+    parser.add_argument("--title", default=None, help="Optional custom BEV title.")
     args = parser.parse_args()
     try:
         if args.frames_json:
@@ -1191,15 +1210,20 @@ def main():
             if args.violation_step is not None and 0 <= int(args.violation_step) < len(frames):
                 v_frame = int(args.violation_step)
             v_suffix = f", violation=F{v_frame}" if v_frame is not None else ""
+            _ez = json.loads(args.ego_zone_json) if args.ego_zone_json else None
+            _az = json.loads(args.attack_zone_json) if args.attack_zone_json else None
+            _default_title = "STATIC BASE SCENE BEV (t=0, E0 + lanes + 3DGS)" if end_frame == 0 else f"ROLLOUT BEV: E0..E{end_frame} (0..{(frames[end_frame]['timestamp'] - frames[0]['timestamp'])/1e6:.1f}s{v_suffix})"
             rendered = render_scene_bev(
                 frames, tracks, end_frame=end_frame, violation_frame=v_frame,
                 margin_m=args.margin_m, ahead_only=True, radius_m=35.0, dpi=120,
                 out_bev_path=args.out_bev, out_traj_path=args.out_traj,
-                title=("STATIC BASE SCENE BEV (t=0, E0 + lanes + 3DGS)" if end_frame == 0 else f"ROLLOUT BEV: E0..E{end_frame} (0..{(frames[end_frame]['timestamp'] - frames[0]['timestamp'])/1e6:.1f}s{v_suffix})"),
+                title=(args.title or _default_title),
                 sample_root = Path(args.sample_root).expanduser().resolve() if args.sample_root else (fp.resolve().parents[1]),
                 highlight_placeable_lanes=bool(args.highlight_placeable_lanes),
                 e0_radius_m=args.e0_radius_m,
                 other_max_frames=args.other_max_frames,
+                ego_zone=_ez,
+                attack_zone=_az,
             )
             payload = {"status": "ok", "frame_count": len(frames), "eval_frames": end_frame + 1, **rendered}
         else:

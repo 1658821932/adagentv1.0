@@ -3,6 +3,10 @@ from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
+import sys as _sys
+_REPO_ROOT = str(Path(__file__).resolve().parents[4])
+if _REPO_ROOT not in _sys.path:
+    _sys.path.insert(0, _REPO_ROOT)
 import shutil
 
 import numpy as np
@@ -161,20 +165,16 @@ def reproject_frames(frames,xy,yaw):
         if 'lidar2global_rotation' in f:
             w,x,y,z=frames[i]['lidar2global_rotation'];a,b=np.cos(delta/2),np.sin(delta/2)
             f['lidar2global_rotation']=[a*w-b*z,a*x-b*y,a*y+b*x,a*z+b*w]
-        orig_l2g=np.asarray(frames[i]['ego2global'],float)@lidar
-        new_l2g=pose@lidar
-        rel_l2l=np.linalg.inv(new_l2g)@orig_l2g
-        orig_yaw_l2g=float(np.arctan2(orig_l2g[1,0],orig_l2g[0,0]))
-        new_yaw_l2g=float(np.arctan2(new_l2g[1,0],new_l2g[0,0]))
+        from common.se3_frames import reproject_box_between_lidars
+        orig_l2g=(np.asarray(frames[i]['ego2global'],float)@lidar).tolist()
+        new_l2g=(pose@lidar).tolist()
+        has_vel = 'gt_velocity_3d' in f['anns']
         for j in range(len(f['anns']['gt_boxes'])):
-            box=np.asarray(f['anns']['gt_boxes'][j],float)
-            pt_new=rel_l2l@np.array([box[0],box[1],box[2],1.0])
-            box[:3]=pt_new[:3]
-            box[6]=float(box[6]+orig_yaw_l2g-new_yaw_l2g)
-            f['anns']['gt_boxes'][j]=box.tolist()
-            if 'gt_velocity_3d' in f['anns']:
-                velocity=np.asarray(f['anns']['gt_velocity_3d'][j],float)
-                f['anns']['gt_velocity_3d'][j]=(np.array([[np.cos(delta),np.sin(delta),0],[-np.sin(delta),np.cos(delta),0],[0,0,1]])@velocity).tolist()
+            vel_in = f['anns']['gt_velocity_3d'][j] if (has_vel and j < len(f['anns']['gt_velocity_3d'])) else None
+            box_new, vel_new = reproject_box_between_lidars(orig_l2g, new_l2g, f['anns']['gt_boxes'][j], vel_in)
+            f['anns']['gt_boxes'][j] = box_new
+            if vel_new is not None:
+                f['anns']['gt_velocity_3d'][j] = vel_new
         if 'can_bus' in f:
             f['can_bus'][:3]=pose[:3,3].tolist()
             if 'ego2global_rotation' in f:f['can_bus'][3:7]=f['ego2global_rotation']
@@ -226,6 +226,67 @@ def attach(scene,frozen):
     if manifest.is_file():shutil.copyfile(manifest,Path(frozen)/'ego-history.json')
 
 
+def validate_ego_history(source, frames, xy, yaw, acceptance, *, route=None, dense=None):
+    """Single canonical kernel validation for edited 0-1.5s ego history (drivable area, actors, driving direction)."""
+    from ego_road_checks import (
+        check_drivable_area_official,
+        check_driving_direction,
+        first_frame_yaw,
+        load_official_drivable,
+    )
+    source = Path(source)
+    times, _, _ = ego_path_from_frames(frames)
+    history_times = np.unique(np.r_[times[times <= TAKEOVER_S + .001], np.linspace(0., TAKEOVER_S, 61)])
+    history_xy = np.column_stack([np.interp(history_times, times, xy[:, i]) for i in range(2)])
+    history_yaw = np.interp(history_times, times, yaw)
+    official = load_official_drivable(source / 'metadata/map_drivable_official.json')
+    route_margin = min(float(acceptance['official_margin_m']), -0.35) if route is not None else float(acceptance['official_margin_m'])
+    road_args = dict(front=EGO_FRONT, rear=EGO_REAR, width=EGO_WIDTH, min_margin_m=route_margin)
+    road = check_drivable_area_official(history_times, history_xy, history_yaw, official, **road_args)
+    road_ok = (road['worst_corner_margin_m'] >= route_margin) if route is not None else road['passed']
+    eff_min = route_margin if route is not None else max(0.0, route_margin)
+    if not road_ok:
+        worst_v = max(road['violations'], key=lambda v: v['distance_outside_m']) if road['violations'] else {}
+        raise ValueError(
+            f"Edited ego history leaves the drivable area at t={worst_v.get('time_s', 0.0):.2f}s "
+            f"(worst_margin={road['worst_corner_margin_m']:.2f}m < {eff_min:.2f}m)"
+        )
+    direction_report = None
+    if route is not None:
+        if dense is not None:
+            dense_road = check_drivable_area_official(*dense, official, **road_args)
+            if dense_road['worst_corner_margin_m'] < route_margin:
+                worst_dv = max(dense_road['violations'], key=lambda v: v['distance_outside_m']) if dense_road['violations'] else {}
+                raise ValueError(
+                    f"Dense ego route history leaves the drivable area at t={worst_dv.get('time_s', 0.0):.2f}s "
+                    f"(worst_margin={dense_road['worst_corner_margin_m']:.2f}m < {route_margin:.2f}m)"
+                )
+        check_history_actors(frames, times, history_times, history_xy, history_yaw)
+        mf_path = source / 'metadata/map_features.json'
+        if mf_path.is_file():
+            yaw0_rad = first_frame_yaw(frames)
+            dir_chk = check_driving_direction(history_times, history_xy, history_yaw, mf_path, yaw0_rad)
+            if not dir_chk['passed']:
+                v0 = dir_chk['violations'][0]
+                raise ValueError(
+                    f"Edited ego history enters oncoming/wrong-way lane at t={v0['time_s']:.2f}s "
+                    f"(heading opposes all containing lane directions by {v0['angle_deg']:.0f} deg)"
+                )
+            if dense is not None:
+                d_times, d_xy, d_yaw = dense
+                dense_dir = check_driving_direction(d_times, d_xy, d_yaw, mf_path, yaw0_rad)
+                if not dense_dir['passed']:
+                    v0 = dense_dir['violations'][0]
+                    raise ValueError(
+                        f"Dense ego route enters oncoming/wrong-way lane at t={v0['time_s']:.2f}s "
+                        f"(heading opposes all containing lane directions by {v0['angle_deg']:.0f} deg)"
+                    )
+            direction_report = dir_chk
+        else:
+            direction_report = {'passed': True, 'status': 'insufficient_evidence', 'violations': [], 'worst_cos': None, 'matched_samples': 0, 'unmatched_samples': int(len(history_times)), 'n_samples': int(len(history_times)), 'n_lanes': 0}
+    return {'road': road, 'direction': direction_report}
+
+
 def prepare(scene,output,targets,acceptance,*,route=None):
     """Write a new scene; never modify source data or accumulated prefix edits."""
     scene=Path(scene).resolve()
@@ -238,53 +299,45 @@ def prepare(scene,output,targets,acceptance,*,route=None):
         xy, yaw, evidence, dense = generate_route(source, frames, route, acceptance)
     else:
         xy,yaw,evidence=generate(frames,targets,acceptance)
-    from ego_road_checks import load_official_drivable,check_drivable_area_official
-    times,_,_=ego_path_from_frames(frames)
-    history_times=np.unique(np.r_[times[times<=TAKEOVER_S+.001],np.linspace(0.,TAKEOVER_S,61)])
-    history_xy=np.column_stack([np.interp(history_times,times,xy[:,i]) for i in range(2)])
-    history_yaw=np.interp(history_times,times,yaw)
-    official = load_official_drivable(source/'metadata/map_drivable_official.json')
-    _route_margin = min(float(acceptance['official_margin_m']), -0.35) if route is not None else acceptance['official_margin_m']
-    road_args = dict(front=EGO_FRONT, rear=EGO_REAR, width=EGO_WIDTH, min_margin_m=_route_margin)
-    road = check_drivable_area_official(history_times,history_xy,history_yaw,official,**road_args)
-    _road_ok = (road['worst_corner_margin_m'] >= _route_margin) if route is not None else road['passed']
-    if not _road_ok:raise ValueError(f"Edited ego history leaves the drivable area (worst_margin={road['worst_corner_margin_m']:.2f}m < {_route_margin:.2f}m)")
-    if route is not None:
-        dense_road = check_drivable_area_official(*dense, official, **road_args)
-        if dense_road['worst_corner_margin_m'] < _route_margin:
-            raise ValueError(f"Dense ego route history leaves the drivable area (worst_margin={dense_road['worst_corner_margin_m']:.2f}m < {_route_margin:.2f}m)")
-        check_history_actors(frames, times, history_times, history_xy, history_yaw)
+    validate_ego_history(source, frames, xy, yaw, acceptance, route=route, dense=dense if route is not None else None)
     output=Path(output);output.mkdir(parents=True,exist_ok=False)
     shutil.copytree(source/'metadata',output/'metadata')
     for name in ('source_asset','original_images'):
         if (source/name).exists():(output/name).symlink_to(source/name,target_is_directory=True)
     changed=reproject_frames(frames,xy,yaw)
+    from common.se3_frames import box_lidar_to_world, frame_l2g
     def _world_actors(f_list):
         rows=[]
         for f in f_list:
-            e2g=np.asarray(f['ego2global'],float); l2e=np.asarray(f['lidar2ego'],float)
-            l2g=e2g@l2e; yaw_l2g=float(np.arctan2(l2g[1,0],l2g[0,0]))
+            l2g=frame_l2g(f)
+            vels=f['anns'].get('gt_velocity_3d')
             row=[]
-            for box in f['anns']['gt_boxes']:
-                pt=l2g@np.array([float(box[0]),float(box[1]),float(box[2]),1.0])
-                row.append((float(pt[0]),float(pt[1]),float(yaw_l2g+float(box[6]))))
+            for j, box in enumerate(f['anns']['gt_boxes']):
+                vel = vels[j] if (isinstance(vels, list) and j < len(vels)) else None
+                w = box_lidar_to_world(l2g, box, vel)
+                row.append((w['pos_world'][0], w['pos_world'][1], w['heading_world'], w['vel_world']))
             rows.append(row)
         return rows
     before_w=_world_actors(frames); after_w=_world_actors(changed)
     for left,right in zip(before_w,after_w):
-        for (bx,by,byaw),(ax,ay,ayaw) in zip(left,right):
+        for (bx,by,byaw,bv),(ax,ay,ayaw,av) in zip(left,right):
             dy=float(np.arctan2(np.sin(byaw-ayaw),np.cos(byaw-ayaw)))
-            if abs(bx-ax)>0.10 or abs(by-ay)>0.10 or abs(dy)>1e-3:
+            v_err = float(np.linalg.norm(np.asarray(bv) - np.asarray(av))) if (bv is not None and av is not None) else 0.0
+            if abs(bx-ax)>0.10 or abs(by-ay)>0.10 or abs(dy)>1e-3 or v_err>1e-3:
                 raise ValueError('Ego history changed another actor in world coordinates')
     (output/'metadata/frames.json').write_text(json.dumps(changed))
+    first_old = np.asarray(frames[0]['ego2global'], dtype=float)
+    first_new = np.asarray(changed[0]['ego2global'], dtype=float)
+    origin_old_f = first_old[:2, 3]
+    yaw_old_f = float(np.arctan2(first_old[1, 0], first_old[0, 0]))
+    origin_new = first_new[:2, 3]
+    yaw_new = float(np.arctan2(first_new[1, 0], first_new[0, 0]))
+
     official_map = output/'metadata/map_drivable_official.json'
     if official_map.is_file():
         road_data = json.loads(official_map.read_text(encoding='utf-8'))
-        origin_old = np.asarray(road_data['first_frame_rear_axle_global'], dtype=float)
-        yaw_old = float(road_data['first_frame_yaw_rad'])
-        first_new = np.asarray(changed[0]['ego2global'], dtype=float)
-        origin_new = first_new[:2, 3]
-        yaw_new = float(np.arctan2(first_new[1, 0], first_new[0, 0]))
+        origin_old = np.asarray(road_data.get('first_frame_rear_axle_global', origin_old_f), dtype=float)
+        yaw_old = float(road_data.get('first_frame_yaw_rad', yaw_old_f))
         dyaw_origin = float(np.arctan2(np.sin(yaw_new - yaw_old), np.cos(yaw_new - yaw_old)))
         if not np.allclose(origin_old, origin_new, atol=1e-9, rtol=0) or abs(dyaw_origin) > 1e-9:
             rot_old = np.array([[np.cos(yaw_old), -np.sin(yaw_old)], [np.sin(yaw_old), np.cos(yaw_old)]])
@@ -298,6 +351,23 @@ def prepare(scene,output,targets,acceptance,*,route=None):
             road_data['first_frame_rear_axle_global'] = origin_new.tolist()
             road_data['first_frame_yaw_rad'] = yaw_new
             official_map.write_text(json.dumps(road_data), encoding='utf-8')
+
+    # Keep translate-only map_features.json synchronized with new first-frame ego origin
+    map_features_file = output/'metadata/map_features.json'
+    if map_features_file.is_file() and not np.allclose(origin_old_f, origin_new, atol=1e-9, rtol=0):
+        mf_data = json.loads(map_features_file.read_text(encoding='utf-8'))
+        shift_mf = origin_old_f - origin_new
+        for feat in (mf_data.values() if isinstance(mf_data, dict) else ()):
+            if not isinstance(feat, dict):
+                continue
+            for key in ('polygon', 'polyline'):
+                pts_raw = feat.get(key)
+                if pts_raw:
+                    pts = np.asarray(pts_raw, dtype=float)
+                    if pts.ndim == 2 and pts.shape[1] >= 2:
+                        pts[:, :2] = pts[:, :2] + shift_mf
+                        feat[key] = pts.tolist()
+        map_features_file.write_text(json.dumps(mf_data), encoding='utf-8')
     evidence.update(source_scene=str(source),source_frames_sha256=hashlib.sha256((source/'metadata/frames.json').read_bytes()).hexdigest(),
         prepared_scene=str(output.resolve()),
         acceptance_policy=deepcopy(acceptance),

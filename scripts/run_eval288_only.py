@@ -151,6 +151,27 @@ def main(*, base=False) -> None:
                     proc.terminate()
 
     elapsed = (time.time() - t0) / 60.0
+    # Export scene_index.csv so Tool 01 (failure_analyzer) can consume this eval archive directly.
+    idx_cols = [
+        "token", "step", "no_at_fault_collisions", "drivable_area_compliance",
+        "ego_progress", "time_to_collision_within_bound", "comfort",
+        "driving_direction_compliance", "score", "first_violation_step",
+        "bev_video", "camera_video", "metadata", "bev_previews", "camera_video_original",
+    ]
+    with csv_path.open(newline="", encoding="utf-8") as _fin, (eval_dir / "scene_index.csv").open("w", newline="", encoding="utf-8") as _fout:
+        _r = csv.DictReader(_fin)
+        _w = csv.DictWriter(_fout, fieldnames=idx_cols)
+        _w.writeheader()
+        for _row in _r:
+            _tok = (_row.get("token") or "").strip()
+            if not _tok or _tok.lower() in ("overall_average", "average", "mean"):
+                continue
+            _meta_rel = f"WE_output/openscene_format/meta_datas/{_tok}.pkl"
+            if not (eval_dir / _meta_rel).is_file():
+                raise FileNotFoundError(f"Missing required eval288 metadata pkl for token {_tok}: {eval_dir / _meta_rel}")
+            _out = {k: _row.get(k, "") for k in idx_cols}
+            _out["metadata"] = _meta_rel
+            _w.writerow(_out)
     s_cur = summarize(csv_path)
     s_base = summarize(BASELINE_CSV)
     s_it1 = summarize(ITER1_CSV)

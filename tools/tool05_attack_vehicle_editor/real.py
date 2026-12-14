@@ -59,22 +59,20 @@ def _e0_yaw_and_speed(frames_path: Path) -> tuple[float, float]:
     return yaw0, v0
 
 
-def _e0_en_to_local(frames_path: Path, xy_en: list[float]) -> list[float] | None:
-    """Pure coordinate rotation: E0-relative [x_east, y_north] -> Tool 05 E0-heading local [x_fwd, y_left]."""
+def _egoup_to_local(xy_egoup: list[float]) -> list[float] | None:
+    """Pure coordinate transform: Ego-Up BEV [x_right, y_fwd] (-x=left, +y=forward) -> Tool 05 E0-local [x_fwd, y_left]."""
     try:
-        yaw0, _ = _e0_yaw_and_speed(frames_path)
-        dx, dy = float(xy_en[0]), float(xy_en[1])
-        c, s = math.cos(yaw0), math.sin(yaw0)
-        return [round(c * dx + s * dy, 3), round(-s * dx + c * dy, 3)]
+        x_right, y_fwd = float(xy_egoup[0]), float(xy_egoup[1])
+        return [round(y_fwd, 3), round(-x_right, 3)]
     except Exception:
         return None
 
 
-def _en_pose_to_local(yaw0: float, xy_en: list[float], yaw_deg_en: float) -> tuple[list[float], float]:
-    c0, s0 = math.cos(yaw0), math.sin(yaw0)
-    dx, dy = float(xy_en[0]), float(xy_en[1])
-    xy_local = [round(c0 * dx + s0 * dy, 3), round(-s0 * dx + c0 * dy, 3)]
-    yaw_local = round(_wrap_angle(math.radians(float(yaw_deg_en)) - yaw0), 4)
+def _egoup_pose_to_local(xy_egoup: list[float], yaw_deg_egoup: float) -> tuple[list[float], float]:
+    """Transform Ego-Up BEV pose (x_right, y_fwd, yaw_deg where +90=forward/up, 180=left, 0=right) to E0-local (x_fwd, y_left, yaw_rad)."""
+    x_right, y_fwd = float(xy_egoup[0]), float(xy_egoup[1])
+    xy_local = [round(y_fwd, 3), round(-x_right, 3)]
+    yaw_local = round(_wrap_angle(math.radians(float(yaw_deg_egoup)) - math.pi / 2.0), 4)
     return xy_local, yaw_local
 
 
@@ -108,42 +106,15 @@ print(json.dumps({{"ok": ok, "msg": msg}}, ensure_ascii=False))
     if str(ADV_CORE_DIR) not in sys.path:
         sys.path.insert(0, str(ADV_CORE_DIR))
     try:
-        import numpy as np
         import acceptance_policy as ap
-        from ego_history import TAKEOVER_S, check_history_actors
+        from ego_history import validate_ego_history
         from ego_history_route import generate as generate_route
-        from ego_road_checks import check_drivable_area_official, load_official_drivable
-        from run_ego_reference import EGO_FRONT, EGO_REAR, EGO_WIDTH, ego_path_from_frames
 
         scene_dir = frames_path.parent.parent
         frames = json.loads(frames_path.read_text())
         acc = ap.for_new_run()
         xy, yaw, report, dense = generate_route(scene_dir, frames, route_local, acc)
-
-        times, _, _ = ego_path_from_frames(frames)
-        history_times = np.unique(np.r_[times[times <= TAKEOVER_S + 0.001], np.linspace(0.0, TAKEOVER_S, 61)])
-        history_xy = np.column_stack([np.interp(history_times, times, xy[:, i]) for i in range(2)])
-        history_yaw = np.interp(history_times, times, yaw)
-
-        official = load_official_drivable(scene_dir / "metadata" / "map_drivable_official.json")
-        relaxed_margin = min(float(acc["official_margin_m"]), -0.35)
-        road_args = dict(front=EGO_FRONT, rear=EGO_REAR, width=EGO_WIDTH, min_margin_m=relaxed_margin)
-        road = check_drivable_area_official(history_times, history_xy, history_yaw, official, **road_args)
-        if road["worst_corner_margin_m"] < relaxed_margin:
-            worst_v = max(road["violations"], key=lambda v: v["distance_outside_m"]) if road["violations"] else {}
-            return False, (
-                f"Leaves drivable area at t={worst_v.get('time_s', 0.0):.2f}s "
-                f"(outside by {abs(road['worst_corner_margin_m']):.2f}m, allowed <= {abs(relaxed_margin):.2f}m). "
-                "Shift the violating end (t=0 -> start_xy_en, t=1.5s -> end_xy_en) slightly inward onto the road."
-            ), None
-        dense_road = check_drivable_area_official(*dense, official, **road_args)
-        if dense_road["worst_corner_margin_m"] < relaxed_margin:
-            worst_v = max(dense_road["violations"], key=lambda v: v["distance_outside_m"]) if dense_road["violations"] else {}
-            return False, (
-                f"Dense route leaves drivable area at t={worst_v.get('time_s', 0.0):.2f}s "
-                f"(outside by {abs(dense_road['worst_corner_margin_m']):.2f}m, allowed <= {abs(relaxed_margin):.2f}m)."
-            ), None
-        check_history_actors(frames, times, history_times, history_xy, history_yaw)
+        validate_ego_history(scene_dir, frames, xy, yaw, acc, route=route_local, dense=dense)
         return True, "ok", report
     except Exception as err:
         msg = str(err)
@@ -232,22 +203,21 @@ def search_ego_route_with_subagent(
     sys_prompt = (
         "You are Tool 05's Ego Trajectory SubAgent. Your job is to propose a physically valid 0-1.5s ego history "
         "route (start pose at t=0 -> takeover pose at t=1.5s) matching the Main Agent's high-level intent.\n"
-        "Coordinate system on the BEV image:\n"
-        "- Origin (0, 0) is original E0; +x is East (right), +y is North (up), 5m major grid ticks.\n"
-        "- Heading yaw_deg: 0=East, +90=North, +/-180=West, -90=South.\n"
+        "Coordinate system on the Ego-Up BEV image (STRICT — matches the image axes & lane references):\n"
+        "- Origin (0, 0) is original E0; +y is Ego FORWARD (screen UP), -x is Ego LEFT (screen LEFT), +x is Ego RIGHT (screen RIGHT), 5m major grid ticks.\n"
+        "- Heading yaw_deg in Ego-Up image frame: +90=Ego FORWARD (screen UP), +180/-180=Ego LEFT (screen LEFT), 0=Ego RIGHT (screen RIGHT), -90=Ego REAR (screen DOWN).\n"
+        "- Therefore, original E0 ALWAYS starts at xy=[0.0, 0.0] pointing straight UP with heading=+90.0 deg! Slightly angled left is e.g. +98 deg; slightly angled right is e.g. +82 deg.\n"
         "Freedom & rules:\n"
-        "- You are NOT locked to a lane centerline! If the instruction asks for an off-center start (e.g. pulling out "
-        "from the right road edge toward the lane center, or shifting lanes), place start_xy_en and end_xy_en freely "
-        "inside the drivable road / light-green 3DGS area.\n"
-        "- Physics: distance between start_xy_en and end_xy_en must roughly equal avg_speed * 1.5s "
-        "(0.5*(start_speed_mps + end_speed_mps)*1.5). Keep steering smooth (<= ~35 deg turn in 1.5s) and avoid other vehicles.\n"
-        "Reply ONLY with a single JSON object:\n"
-        '{"start_xy_en": [x, y], "start_yaw_deg": deg, "start_speed_mps": v0, '
-        '"end_xy_en": [x, y], "end_yaw_deg": deg, "end_speed_mps": v1, "reason": "brief explanation"}'
+        "- You are NOT locked to a lane centerline! If the instruction asks for an off-center start (e.g. closer to left/right lane edge or angled slightly toward a curb), place start_xy_egoup and end_xy_egoup freely inside the drivable road / light-green 3DGS area.\n"
+        "- Physics: chord distance between start_xy_egoup and end_xy_egoup must match avg_speed * 1.5s "
+        "(0.5*(start_speed_mps + end_speed_mps)*1.5) within +-0.5m, aligned with the average heading, smooth steering (|dyaw| <= 20 deg in 1.5s), and avoid other vehicles.\n"
+        "Reply ONLY with a single JSON object (using Ego-Up [x_right, y_fwd] coordinates):\n"
+        '{"start_xy_egoup": [x_right, y_fwd], "start_yaw_deg": deg, "start_speed_mps": v0, '
+        '"end_xy_egoup": [x_right, y_fwd], "end_yaw_deg": deg, "end_speed_mps": v1, "reason": "brief explanation"}'
     )
 
     user_text = (
-        f"Original E0 pose: xy=[0.0, 0.0], heading={yaw0_deg} deg, speed={v0:.2f} m/s.\n"
+        f"Original E0 pose (Ego-Up BEV frame): xy=[0.0, 0.0], heading=+90.0 deg (pointing straight UP), speed={v0:.2f} m/s.\n"
         f"Requested ego_zone (yellow dashed circle, soft guide): {ego_zone.model_dump() if ego_zone else 'none'}\n"
         f"Requested ego_instruction: {ego_instruction or 'Follow ego_zone naturally along the road'}\n"
         f"Requested target speed at 1.5s: {target_speed_mps if target_speed_mps is not None else 'keep natural / per instruction'}\n"
@@ -271,8 +241,20 @@ def search_ego_route_with_subagent(
         messages.append({"role": "assistant", "content": reply})
         try:
             proposal = _extract_json_obj(reply)
-            s_xy, s_yaw = _en_pose_to_local(yaw0, proposal["start_xy_en"], proposal["start_yaw_deg"])
-            e_xy, e_yaw = _en_pose_to_local(yaw0, proposal["end_xy_en"], proposal["end_yaw_deg"])
+        except Exception as parse_err:
+            attempts.append({"iter": it, "status": "parse_error", "error": str(parse_err)})
+            messages.append({"role": "user", "content": f"JSON parse error: {parse_err}. Reply ONLY with a valid JSON object."})
+            continue
+        _req_keys = ("start_xy_egoup", "start_yaw_deg", "start_speed_mps", "end_xy_egoup", "end_yaw_deg", "end_speed_mps")
+        _missing = [k for k in _req_keys if k not in proposal]
+        if _missing:
+            err_msg = f"Missing required Ego-Up route fields: {_missing}. Expected keys: {list(_req_keys)}."
+            attempts.append({"iter": it, "status": "schema_error", "error": err_msg, "proposal": proposal})
+            messages.append({"role": "user", "content": f"Schema error: {err_msg} Reply ONLY with valid JSON containing all required keys."})
+            continue
+        try:
+            s_xy, s_yaw = _egoup_pose_to_local(proposal["start_xy_egoup"], proposal["start_yaw_deg"])
+            e_xy, e_yaw = _egoup_pose_to_local(proposal["end_xy_egoup"], proposal["end_yaw_deg"])
             s_spd = max(0.0, float(proposal["start_speed_mps"]))
             e_spd = max(0.0, float(proposal["end_speed_mps"]))
             route_local = {
@@ -283,9 +265,9 @@ def search_ego_route_with_subagent(
                 "end_yaw_rad": e_yaw,
                 "end_speed_mps": round(e_spd, 2),
             }
-        except Exception as parse_err:
-            attempts.append({"iter": it, "status": "parse_error", "error": str(parse_err)})
-            messages.append({"role": "user", "content": f"JSON parse error: {parse_err}. Reply ONLY with valid JSON."})
+        except Exception as val_err:
+            attempts.append({"iter": it, "status": "schema_error", "error": str(val_err), "proposal": proposal})
+            messages.append({"role": "user", "content": f"Invalid Ego-Up field values: {val_err}. Check [x_right, y_fwd], yaw_deg, and speed_mps numeric types."})
             continue
 
         ok, msg, report = _validate_ego_route_physically(frames_path, route_local)
@@ -303,7 +285,7 @@ def search_ego_route_with_subagent(
             "role": "user",
             "content": (
                 f"Physical check rejected attempt {it}: {msg}\n"
-                "Adjust start_xy_en, start_yaw_deg, start_speed_mps, end_xy_en, end_yaw_deg, or end_speed_mps "
+                "Adjust start_xy_egoup, start_yaw_deg, start_speed_mps, end_xy_egoup, end_yaw_deg, or end_speed_mps "
                 "so the 1.5s trajectory is physically feasible and stays inside the drivable road. Reply ONLY with JSON."
             ),
         })
@@ -321,74 +303,46 @@ def render_zone_overlay_bev(
 ) -> tuple[Path | None, list[list[list[float]]]]:
     """Render static base BEV with translucent dashed circles for ego_zone (yellow) and attack_zone (purple).
 
-    Also returns 3DGS-covered directed placeable_lanes in E0-relative [x_east, y_north] coordinates.
+    Delegates directly to structure_facts.py native zone overlay rendering (using true E0 metric origin).
+    Also returns 3DGS-covered directed placeable_lanes in Ego-Up [x_right, y_fwd] coordinates.
     """
     py = _gis_python()
     if not py:
         return None, []
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    ez = ego_zone.model_dump() if ego_zone is not None else None
-    az = attack_zone.model_dump() if attack_zone is not None else None
-    script = f"""
-import importlib.util, json, sys
-from pathlib import Path
-import matplotlib
-matplotlib.use('Agg')
-from matplotlib.figure import Figure
-from matplotlib.patches import Circle
-_spec = importlib.util.spec_from_file_location('sf', {str(STRUCTURE_FACTS_SCRIPT)!r})
-sf = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(sf)
-
-frames = json.loads(Path({str(frames_path)!r}).read_text())
-ox, oy = float(frames[0]['ego2global'][0][3]), float(frames[0]['ego2global'][1][3])
-ez = {ez!r}
-az = {az!r}
-
-orig_savefig = Figure.savefig
-def hooked(self, fname, *args, **kwargs):
-    ax = self.axes[0]
-    if ez is not None:
-        cx, cy = ox + float(ez['center_xy'][0]), oy + float(ez['center_xy'][1])
-        r = float(ez['radius_m'])
-        ax.add_patch(Circle((cx, cy), r, facecolor='#facc15', edgecolor='#ca8a04', linestyle='--', linewidth=2.4, alpha=0.22, zorder=15))
-        ax.add_patch(Circle((cx, cy), r, facecolor='none', edgecolor='#ca8a04', linestyle='--', linewidth=2.4, alpha=0.92, zorder=16))
-        ax.text(cx, cy + r + 1.0, f"EGO zone (r={{r:.0f}}m)", color='#854d0e', fontsize=9, fontweight='bold', ha='center', zorder=17,
-                bbox=dict(boxstyle='round,pad=0.2', fc='white', ec='#ca8a04', alpha=0.88))
-    if az is not None:
-        cx, cy = ox + float(az['center_xy'][0]), oy + float(az['center_xy'][1])
-        r = float(az['radius_m'])
-        ax.add_patch(Circle((cx, cy), r, facecolor='#9333ea', edgecolor='#7e22ce', linestyle='--', linewidth=2.4, alpha=0.20, zorder=15))
-        ax.add_patch(Circle((cx, cy), r, facecolor='none', edgecolor='#7e22ce', linestyle='--', linewidth=2.4, alpha=0.92, zorder=16))
-        ax.text(cx, cy + r + 1.0, f"Attack zone (r={{r:.0f}}m)", color='#581c87', fontsize=9, fontweight='bold', ha='center', zorder=17,
-                bbox=dict(boxstyle='round,pad=0.2', fc='white', ec='#7e22ce', alpha=0.88))
-    ax.set_title('PLANNED ZONES ON STATIC BASE BEV (E0 + lanes + 3DGS)')
-    return orig_savefig(self, fname, *args, **kwargs)
-
-Figure.savefig = hooked
-sys.argv = [
-    'structure_facts.py', '--frames-json', {str(frames_path)!r},
-    *(['--sample-root', {str(sample_root)!r}] if {sample_root is not None!r} else []),
-    '--out-bev', {str(out_path)!r}, '--out-traj', {str(out_path.with_suffix('.json'))!r},
-    '--max-frames', '1', '--margin-m', '35.0', '--highlight-placeable-lanes',
-    '--e0-radius-m', '35.0', '--other-max-frames', '1',
-]
-sf.main()
-"""
-    proc = subprocess.run([py, "-c", script], cwd=str(PROJECT_ROOT), env={**os.environ, "PYTHONPATH": str(PROJECT_ROOT)}, capture_output=True, text=True, timeout=90)
+    cmd = [
+        py, str(STRUCTURE_FACTS_SCRIPT),
+        "--frames-json", str(frames_path),
+        "--out-bev", str(out_path),
+        "--out-traj", str(out_path.with_suffix(".json")),
+        "--max-frames", "1",
+        "--margin-m", "35.0",
+        "--highlight-placeable-lanes",
+        "--e0-radius-m", "35.0",
+        "--other-max-frames", "1",
+        "--title", "PLANNED ZONES ON STATIC BASE BEV (E0 + lanes + 3DGS)",
+    ]
+    if sample_root is not None:
+        cmd.extend(["--sample-root", str(sample_root)])
+    if ego_zone is not None:
+        cmd.extend(["--ego-zone-json", json.dumps(ego_zone.model_dump(), ensure_ascii=False)])
+    if attack_zone is not None:
+        cmd.extend(["--attack-zone-json", json.dumps(attack_zone.model_dump(), ensure_ascii=False)])
+    proc = subprocess.run(cmd, cwd=str(PROJECT_ROOT), env={**os.environ, "PYTHONPATH": str(PROJECT_ROOT)}, capture_output=True, text=True, timeout=90)
+    if proc.returncode != 0 or not out_path.is_file():
+        err_tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-3:]
+        print(f"[tool05] render_zone_overlay_bev failed (rc={proc.returncode}, exists={out_path.is_file()}): {' | '.join(err_tail)}", file=sys.stderr, flush=True)
+        return None, []
     lanes: list[list[list[float]]] = []
-    if proc.returncode == 0 and proc.stdout:
+    if proc.stdout:
         for line in reversed(proc.stdout.splitlines()):
             line = line.strip()
             if line.startswith("{") and line.endswith("}"):
-                try:
-                    payload = json.loads(line)
-                    if isinstance(payload.get("placeable_lanes"), list):
-                        lanes = payload["placeable_lanes"]
-                    break
-                except Exception:
-                    pass
-    return (out_path if proc.returncode == 0 and out_path.is_file() else None), lanes
+                payload = json.loads(line)
+                if isinstance(payload.get("placeable_lanes"), list):
+                    lanes = payload["placeable_lanes"]
+                break
+    return out_path, lanes
 
 
 def run(input_data: dict) -> dict:
@@ -419,6 +373,7 @@ def run(input_data: dict) -> dict:
                 reference_bev_image=ref_bev,
                 base_bev_image=base_bev,
                 ego_reference_frames_path=data.ego_reference_frames_path,
+                target_failure_mode=(getattr(data, "target_failure_mode", None) or base.get("target_failure_mode")),
                 timeout=data.timeout,
                 llm_client=llm_client,
             )
@@ -434,9 +389,20 @@ def run(input_data: dict) -> dict:
                 "result": auto_out["result"],
                 "meta": {
                     "mode": "autonomous_4tool",
+                    "scene_rev": auto_out.get("scene_rev"),
+                    "verified_rev": auto_out.get("verified_rev"),
+                    "edit_completed": auto_out.get("edit_completed"),
+                    "sim_executed": auto_out.get("sim_executed"),
+                    "verify_valid": auto_out.get("verify_valid"),
+                    "target_hit": auto_out.get("target_hit"),
+                    "budget_exhausted": auto_out.get("budget_exhausted"),
+                    "candidate_ready_for_t06": auto_out.get("candidate_ready_for_t06"),
                     "deleted_tracks": auto_out.get("deleted_tracks"),
                     "target_track": auto_out.get("target_track"),
                     "last_verify": auto_out.get("last_verify"),
+                    "last_verify_stale": auto_out.get("last_verify_stale"),
+                    "autonomous_finished": auto_out.get("finished"),
+                    "autonomous_timed_out": auto_out.get("timed_out"),
                     "trace": auto_out.get("trace"),
                 },
             }
@@ -482,14 +448,18 @@ def run(input_data: dict) -> dict:
                         if _sd.is_dir():
                             _sd.joinpath("deleted_tracks.json").write_text(Path(deleted_tracks_info["deleted_tracks_json"]).read_text(encoding="utf-8"), encoding="utf-8")
                 return {"status": "success", "tool": "attack_vehicle_editor", "result": exported}
-        need_ego_subagent = bool(data.edit_ego and data.ego_route is None and (data.ego_zone is not None or (data.ego_instruction is not None and data.ego_target_speed_mps is None)))
+        need_ego_subagent = bool(data.edit_ego and data.ego_route is None and (data.ego_zone is not None or data.ego_instruction is not None))
         zone_overlay_path = None
         placeable_lanes: list[list[list[float]]] = []
         if data.ego_zone is not None or data.attack_zone is not None or need_ego_subagent:
-            zone_dir = Path(data.attack_input_ref).expanduser().parent if data.attack_input_ref else (PROJECT_ROOT / "logs" / "tool05_zones")
+            import uuid as _zone_uuid
+            if data.attack_input_ref:
+                zone_out_png = Path(data.attack_input_ref).expanduser().parent / "planned_zones_bev.png"
+            else:
+                zone_out_png = PROJECT_ROOT / "logs" / "tool05_zones" / f"planned_zones_bev_{os.getpid()}_{_zone_uuid.uuid4().hex[:8]}.png"
             zone_overlay_path, placeable_lanes = render_zone_overlay_bev(
                 frames_path,
-                zone_dir / "planned_zones_bev.png",
+                zone_out_png,
                 ego_zone=data.ego_zone,
                 attack_zone=data.attack_zone,
                 sample_root=frames_path.parent.parent,
@@ -564,7 +534,7 @@ def run(input_data: dict) -> dict:
             "timeout": data.timeout,
         }
         if data.attack_zone is not None:
-            local_xy = _e0_en_to_local(frames_path, data.attack_zone.center_xy)
+            local_xy = _egoup_to_local(data.attack_zone.center_xy)
             if local_xy is not None:
                 stage_b_args["spatial_hint"] = {
                     "attack_start_xy_m": local_xy,
