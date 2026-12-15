@@ -18,6 +18,7 @@ class Input(InputModel):
     model_name: NonEmptyStr | None = Field(default=None, description='Optional experiment label override; the adapter supplies its fixed default when omitted.')
     data_type: NonEmptyStr | None = Field(default=None, description='Optional native scenario data type override; the adapter supplies its fixed default when omitted.')
     batch_scenario_pkls: list[NonEmptyStr] | None = Field(default=None, description='Optional list of per-scene scenario .pkl paths to merge and evaluate in a single persistent WorldEngine process (batch mode).')
+    batch_asset_folders: list[NonEmptyStr] | None = Field(default=None, description='Per-scene asset dirs matching batch_scenario_pkls.')
     visualize_video: bool | None = Field(default=None, description='Optional override for WorldEngine camera video export (defaults to False in batch mode, True in single-scene mode).')
     visualize_BEV: bool | None = Field(default=None, description='Optional override for WorldEngine BEV video export (defaults to False).')
     challenge_run_baseline_diagnostic: bool = Field(default=False, description='Optionally simulate original scene for diagnosis only; no original-scene safety gate.')
@@ -39,7 +40,7 @@ class Input(InputModel):
     num_future: PositiveInt | None = Field(default=None, description='Future frame count; derived from the total budget when omitted.')
     max_frame_per_scene: Annotated[int, Field(ge=5)] = Field(default=DEFAULT_NATIVE_FRAMES, description='Normal native score-only and RL collection both use 16 frames: score 1.5-7.5s at 2Hz with num_history=4. Dense collection needs at least 24 real source frames for its 8-frame lookahead. Change only for an explicitly requested other window; num_history + num_future must equal this budget.')
     sampling_poses: PositiveInt | None = Field(default=None, description='Derived automatically from scene frames minus history for full-rollout PDM. Omit this field; a legacy explicit value must equal the derived interval count. Does not change VAD prediction horizon.')
-    with_dense_reward_manager: bool = Field(default=True, description='Collect native 8192-candidate PDM rewards for subsequent RLFT. On by default so every native run yields a training package; the last 8 source frames are reserved as the reward lookahead and are not driven. Turn off only for a pure score-only diagnosis.')
+    with_dense_reward_manager: bool = Field(default=True, description='Collect native 8192-candidate PDM rewards for subsequent RLFT. On by default so every native run yields a training package; the last 8 source frames are reserved as the reward lookahead and are not driven. Set false for fast failure screening when RLFT training and vocab_solvability are not requested (saves ~2 min/scene).')
     ego_policy: NonEmptyStr | None = Field(default=None, description='Optional native ego policy override.')
     ego_controller: NonEmptyStr | None = Field(default=None, description='Optional native ego controller override.')
     ego_client: NonEmptyStr | None = Field(default=None, description='Optional native planner-client override.')
@@ -65,12 +66,21 @@ class Input(InputModel):
                 raise ValueError("attack_result must be a successful attack_vehicle_editor result")
             atk = atk["result"]
         if isinstance(atk, dict):
-            sim = atk.get("simulation_input") or {}
-            for k in ("scenario_data_folder_path", "asset_folder_path", "scenario_pkl_file_name"):
-                if not data.get(k) and sim.get(k):
-                    data[k] = sim[k]
-            if not data.get("collision_target_track") and atk.get("target_track") and data.get("execution_mode", "native") == "native":
-                data["collision_target_track"] = atk["target_track"]
+            batch_pkls = atk.get("batch_scenario_pkls")
+            if isinstance(batch_pkls, list) and len(batch_pkls) >= 2 and not data.get("batch_scenario_pkls"):
+                data["batch_scenario_pkls"] = list(batch_pkls)
+                if isinstance(atk.get("batch_asset_folders"), list) and atk["batch_asset_folders"] and not data.get("batch_asset_folders"):
+                    data["batch_asset_folders"] = list(atk["batch_asset_folders"])
+                data.pop("collision_target_track", None)
+            elif not data.get("batch_scenario_pkls"):
+                sim = atk.get("simulation_input") or {}
+                for k in ("scenario_data_folder_path", "asset_folder_path", "scenario_pkl_file_name"):
+                    if not data.get(k) and sim.get(k):
+                        data[k] = sim[k]
+                if not data.get("collision_target_track") and atk.get("target_track") and data.get("execution_mode", "native") == "native":
+                    data["collision_target_track"] = atk["target_track"]
+            if isinstance(data.get("batch_scenario_pkls"), list) and len(data["batch_scenario_pkls"]) > 1:
+                data.pop("collision_target_track", None)
         return data
 
     @model_validator(mode="after")
@@ -107,3 +117,4 @@ class Output(OutputModel):
     rlft_data_report: dict[str, Any] | None = Field(default=None, description="Annotation export status, counts and manifest_path; no_eligible_scenes is not a failed simulation.")
     pdm_challenge: dict | None = Field(default=None, description='Independent baseline/attack PDM outcomes; not an official native PDM score.')
     batch_results: dict[str, Any] | None = Field(default=None, description='Per-scene official PDM sub-scores keyed by short scene token when running in batch mode.')
+    staged_scenario_pkl: NonEmptyStr | None = Field(default=None, description='Staged scenario .pkl executed; pass to failure_case_filter.')

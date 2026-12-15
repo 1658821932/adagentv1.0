@@ -14,7 +14,7 @@ from mcp_servers.scene_editing.core.adversarial.llm_request_policy import apply_
 from mcp_servers.scene_editing.core.adversarial.ego_tool_transport import require_native_call,validate_exposed_call
 
 CORE=Path(__file__).resolve().parents[1]/'mcp_servers/scene_editing/core/adversarial'
-CASES=[('thinking','max'),('kimi','high'),('qwen','xhigh')]
+CASES=[('thinking','max'),('kimi','high'),('qwen','xhigh'),('openai','medium')]
 
 def profile(dialect,effort):
     return dict(request_dialect=dialect,thinking_mode='enabled',reasoning_effort=effort,
@@ -44,6 +44,8 @@ def test_host_and_backend_have_identical_managed_parameters(monkeypatch,dialect,
         assert 'reasoning_effort' not in actual
     elif dialect=='kimi':
         assert actual['reasoning_effort']=='high' and 'extra_body' not in actual
+    elif dialect=='openai':
+        assert actual['reasoning_effort']=='medium' and 'extra_body' not in actual
     else:
         assert actual['extra_body']==dict(thinking=dict(type='enabled')) and actual['reasoning_effort']=='max'
 
@@ -64,7 +66,7 @@ def test_editor_auto_preserves_the_forced_tool_and_candidate_gate():
     assert choice=='auto' and exposed==[tools()[0]]
     assert require_native_call('required',tools(),tool_choice_policy='auto')[0]=='auto'
 
-@pytest.mark.parametrize('dialect,effort',[('thinking','medium'),('kimi','medium'),('qwen','max')])
+@pytest.mark.parametrize('dialect,effort',[('thinking','medium'),('kimi','medium'),('qwen','max'),('openai','max')])
 def test_wrong_model_effort_rejected_before_network(dialect,effort):
     with pytest.raises(ValueError,match='reasoning_effort'):validate_request_policy(profile(dialect,effort))
 
@@ -106,7 +108,7 @@ def test_cli_saves_managed_policy_without_credentials(tmp_path,dialect,effort):
 
 @pytest.mark.parametrize('dialect,native', [
     ('thinking', ('low','high','max')), ('kimi', ('low','high','max')),
-    ('qwen', ('low','medium','xhigh')),
+    ('qwen', ('low','medium','xhigh')), ('openai', ('low','medium','high')),
 ])
 def test_project_levels_map_to_supported_native_effort(monkeypatch,dialect,native):
     from mcp_servers.scene_editing.core.adversarial.llm_request_policy import effective_reasoning_effort
@@ -122,4 +124,4 @@ def test_project_levels_map_to_supported_native_effort(monkeypatch,dialect,nativ
 
 def test_unsupported_managed_dialect_fails_before_request():
     with pytest.raises(ValueError,match='request_dialect'):
-        validate_request_policy(profile('openai','xhigh'))
+        validate_request_policy(profile('anthropic','xhigh'))

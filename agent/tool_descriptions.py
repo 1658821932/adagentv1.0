@@ -13,10 +13,40 @@ TOOLS = [TOOL01, TOOL02, TOOL03, TOOL04, TOOL05, TOOL06, TOOL07, TOOL08]
 # result_ref path string, never an inlined copy of a previous tool result.
 # A task-supplied bound scene is also a supported direct attack input.
 REFERENCE_FIELDS = {
-    "edit_planner": {"retrieval_result": "Absolute result_ref path of the successful video_retriever history step."},
-    "attack_vehicle_editor": {"scene_ref": "Absolute result_ref path of the successful video_retriever history step."},
+    "video_retriever": {"failure_analysis": "Absolute result_ref path of the successful failure_analyzer history step."},
+    "edit_planner": {
+        "failure_analysis": "Absolute result_ref path of the successful failure_analyzer history step.",
+        "scenario_result": "Absolute result_ref path of the successful scene_instance_generator history step (legacy).",
+        "retrieval_result": "Absolute result_ref path of the successful video_retriever history step.",
+    },
+    "attack_vehicle_editor": {
+        "edit_plan_ref": "Absolute result_ref path of the successful edit_planner history step.",
+        "scene_ref": "Absolute result_ref path of the successful video_retriever history step.",
+    },
     "policy_runner": {"attack_result": "Absolute result_ref path of the successful attack_vehicle_editor history step."},
 }
+
+
+def _prune_unused_defs(schema_root: dict, definitions: dict) -> dict:
+    """Keep only $defs entries transitively referenced via $ref under schema_root."""
+    if not definitions:
+        return {}
+    needed: set[str] = set()
+    queue: list[object] = [schema_root]
+    while queue:
+        node = queue.pop()
+        if isinstance(node, dict):
+            ref = node.get("$ref")
+            if isinstance(ref, str) and ref.startswith("#/$defs/"):
+                name = ref.removeprefix("#/$defs/").split("/", 1)[0]
+                if name in definitions and name not in needed:
+                    needed.add(name)
+                    queue.append(definitions[name])
+            for val in node.values():
+                queue.append(val)
+        elif isinstance(node, list):
+            queue.extend(node)
+    return {k: v for k, v in definitions.items() if k in needed}
 
 
 
@@ -85,8 +115,10 @@ def get_function_tools():
             "required":["reason","arguments"],"additionalProperties":False,
         }
         if definitions:
-            parameters["$defs"] = definitions
-        description = {k:v for k,v in tool.items() if k not in ("name","input_schema")}
+            pruned_defs = _prune_unused_defs(arguments, definitions)
+            if pruned_defs:
+                parameters["$defs"] = pruned_defs
+        description = {k: v for k, v in tool.items() if k not in ("name", "input_schema") and v}
         functions.append({"type":"function","function":{
             "name":tool["name"],"description":json.dumps(description,ensure_ascii=False),
             "parameters":parameters}})

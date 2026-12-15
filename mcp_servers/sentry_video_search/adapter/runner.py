@@ -31,6 +31,9 @@ def main() -> None:
             result = search_local(
                 requirement.strip(), SearchConfig.for_library(library),
                 excluded_scene_tokens=payload.get("excluded_scene_tokens", ()),
+                query_profile=payload.get("query_profile"),
+                top_k=int(payload.get("top_k") or 3),
+                use_rerank=bool(payload.get("use_rerank", True)),
             )
 
         print(json.dumps({"status": "success", "result": result.to_dict()}, ensure_ascii=False))

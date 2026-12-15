@@ -9,7 +9,7 @@ import pytest
 CORE=Path(__file__).resolve().parents[1]/'mcp_servers/scene_editing/core/adversarial'
 if str(CORE) not in sys.path:sys.path.insert(0,str(CORE))
 import acceptance_policy as policy
-from attack_configuration import AttackConfigurationError, normalize_constraints
+from attack_configuration import AttackConfigurationError, normalize_constraints, same_scene_constraints
 
 
 def test_default_lock_history_and_event_window_remain_distinct():
@@ -83,3 +83,11 @@ def test_real_backend_to_workflow_reaches_request_preparation_without_an_api(tmp
     assert request['constraints']['event_window_s']==[1.5,7.5]
     assert request['required_operation']==operation
     assert not (output/'attack/object_selection').exists()
+
+
+def test_same_scene_constraints_ignores_revision_feedback():
+    base = normalize_constraints({'acceptance_policy': policy.for_new_run()})
+    with_feedback = {**base, 'revision_feedback': 'Try slightly earlier trigger', 'target_window_s': [2.0, 5.5]}
+    assert same_scene_constraints(base, with_feedback) is True
+    changed_lock = {**base, 'attack_prefix_lock_s': 0.5}
+    assert same_scene_constraints(base, changed_lock) is False

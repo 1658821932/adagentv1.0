@@ -357,3 +357,80 @@ def test_record_run_if_configured_only_records_actually_used(tmp_path, monkeypat
     }))
     assert record_run_if_configured(r_used, run_id="run_used") == "tok_actually_used"
     assert load_excluded_scene_tokens(pool_file) == ["tok_actually_used"]
+
+
+def test_scene_pool_records_all_passing_batch_scenes(tmp_path, monkeypatch):
+    from common.scene_pool import (
+        EXCLUDE_ENV_VAR,
+        classify_run_result,
+        extract_succeeded_base_scene_token,
+        extract_succeeded_base_scene_tokens,
+        load_excluded_scene_tokens,
+        record_run_if_configured,
+    )
+
+    pool_file = tmp_path / "used_base_scenes.json"
+    monkeypatch.setenv(EXCLUDE_ENV_VAR, str(pool_file))
+
+    r_batch = tmp_path / "run_batch"
+    (r_batch / "tools" / "step_01_attack_vehicle_editor").mkdir(parents=True)
+    (r_batch / "tools" / "step_01_attack_vehicle_editor" / "output.json").write_text(json.dumps({
+        "status": "success",
+        "result": {
+            "status": "completed",
+            "batch_results": [
+                {"rank": 1, "scene_token": "tok_batch_1", "status": "completed"},
+                {"rank": 2, "scene_token": "tok_batch_2", "status": "completed"},
+                {"rank": 3, "scene_token": "tok_batch_3_safe", "status": "completed"},
+            ],
+        },
+    }))
+    (r_batch / "tools" / "step_02_policy_runner").mkdir(parents=True)
+    (r_batch / "tools" / "step_02_policy_runner" / "output.json").write_text(json.dumps({
+        "status": "success",
+        "result": {
+            "pdm_subscores": {"overall_average": {"score": 0.3, "first_violation_step": 11.0}},
+            "batch_results": {
+                "tok_batch_1": {"token": "2021.10-tok_batch_1", "score": 0.0, "first_violation_step": 11.0},
+                "tok_batch_2": {"token": "2021.10-tok_batch_2", "score": 0.0, "first_violation_step": 12.0},
+                "tok_batch_3_safe": {"token": "2021.10-tok_batch_3_safe", "score": 0.9, "first_violation_step": None},
+            },
+        },
+    }))
+
+    assert extract_succeeded_base_scene_tokens(r_batch) == ["tok_batch_1", "tok_batch_2"]
+    assert extract_succeeded_base_scene_token(r_batch) == "tok_batch_1"
+    cls = classify_run_result(r_batch)
+    assert cls["bucket"] == "class_1_success"
+    assert record_run_if_configured(r_batch, run_id="run_batch") == "tok_batch_1,tok_batch_2"
+    assert load_excluded_scene_tokens(pool_file) == ["tok_batch_1", "tok_batch_2"]
+
+
+def test_rerank_supports_five_candidates(monkeypatch, tmp_path, fake_rerank):
+    deleted, captured = [], []
+
+    def upload(path, key, settings):
+        return f"https://example.invalid/staged/{path.stem}.mp4"
+
+    def audited(call, payload, **kwargs):
+        captured.append(payload)
+        return SimpleNamespace(status_code=200), dict(output=dict(results=[
+            dict(index=4, relevance_score=0.95),
+            dict(index=0, relevance_score=0.40),
+        ]))
+
+    monkeypatch.setattr(fake_rerank, "_upload", upload)
+    monkeypatch.setattr(fake_rerank, "_delete", lambda url, settings: deleted.append(url))
+    monkeypatch.setattr("common.llm_audit.audited_json_call", audited)
+
+    six_hits = [
+        dict(source_file=f"/{i}.mp4", start_time=0.0, end_time=1.0, similarity_score=0.9 - 0.05 * i)
+        for i in range(6)
+    ]
+    winner, details = fake_rerank.rerank_hits("oncoming car", six_hits, run_dir=tmp_path / "run", max_candidates=5)
+    assert fake_rerank.MAX_VIDEO_CANDIDATES == 5
+    assert details["candidate_count"] == 5
+    assert winner["source_file"] == "/4.mp4"
+    documents = captured[0]["input"]["documents"]
+    assert len(documents) == 5
+    assert sorted(deleted) == sorted(doc["video"] for doc in documents)

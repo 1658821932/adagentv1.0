@@ -93,3 +93,64 @@ def test_main_function_stream_retries_before_first_chunk(monkeypatch):
     client.client = NS(chat=NS(completions=NS(create=create)))
     result = client.call_functions([], [])
     assert result['finish_reason'] == 'stop' and len(calls) == 2
+
+
+def test_chat_retries_zero_output_empty_stream_but_not_after_reasoning(monkeypatch):
+    from types import SimpleNamespace as NS
+    from agent.llm_client import LLMClient
+
+    monkeypatch.setattr('time.sleep', lambda _: None)
+    monkeypatch.delenv('ADAGENT_API_KEY_LEASE_DIR', raising=False)
+    calls = []
+
+    def create_empty_then_ok(**kwargs):
+        calls.append(1)
+        if len(calls) <= 4:
+            chunks = [
+                NS(usage=None, choices=[NS(delta=NS(reasoning_content='', content=''), finish_reason=None)]),
+                NS(usage=None, choices=[]),
+                NS(usage=NS(model_dump=lambda: {'prompt_tokens': 0, 'completion_tokens': 0}), choices=[]),
+            ]
+        else:
+            chunks = [
+                NS(usage=None, choices=[NS(delta=NS(reasoning_content=None, content='{"suitability":"ready"}'), finish_reason='stop')]),
+            ]
+        class Stream:
+            def __iter__(self): return iter(chunks)
+            def close(self): return None
+        return Stream()
+
+    client = LLMClient.__new__(LLMClient)
+    client.model = 'MiniMax-M4'
+    client.max_tokens = 128
+    client.timeout = 60
+    client.no_output_timeout = 30
+    client.base_url = 'https://example.invalid'
+    client.api_key = 'k0'
+    client._api_keys = ['k0', 'k1']
+    client._key_slot = 0
+    client.on_delta = None
+    client.on_retry = None
+    client.request_profile = {}
+    client.client = NS(chat=NS(completions=NS(create=create_empty_then_ok)))
+    assert client.chat([{'role': 'user', 'content': 'hi'}]) == '{"suitability":"ready"}'
+    assert len(calls) == 5
+
+    # If reasoning_content arrived before empty content, do NOT retry (avoid burning tokens on truncation).
+    trunc_calls = []
+
+    def create_reasoning_only(**kwargs):
+        trunc_calls.append(1)
+        chunks = [
+            NS(usage=None, choices=[NS(delta=NS(reasoning_content='long thinking', content=''), finish_reason='length')]),
+        ]
+        class Stream:
+            def __iter__(self): return iter(chunks)
+            def close(self): return None
+        return Stream()
+
+    client.client = NS(chat=NS(completions=NS(create=create_reasoning_only)))
+    with pytest.raises(RuntimeError, match='LLM returned empty response'):
+        client.chat([{'role': 'user', 'content': 'hi'}])
+    assert len(trunc_calls) == 1
+

@@ -102,3 +102,8 @@ mcp_servers/worldengine_failure_analysis/core/configs/complete.json
 /test_pipeline.py
 /test_rerank_parallel.py
 /.worktrees/
+
+# Large presentations and internal project meeting notes / drafts
+/docs/World Corner Agent（多参与体博弈）.pptx
+/docs/智能纪要：自动驾驶仿真场景生成项目二期工作会 2026年12月10日.pdf
+/docs/自动驾驶高真实感仿真场景智能生成技术项目二期_技术策划报告_初稿.md

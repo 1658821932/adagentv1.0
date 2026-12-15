@@ -1,10 +1,63 @@
+from __future__ import annotations
 import cv2, numpy as np
 import imageio
+import json
 import os
+import shutil
+import subprocess
 from tqdm import tqdm
 from pathlib import Path
 from worldengine.engine.engine_utils import get_engine
 WORLDENGINE_ROOT = os.getenv('WORLDENGINE_ROOT', os.path.abspath('.'))
+
+
+def _resolve_ffmpeg_bin() -> str | None:
+    env_ff = (os.getenv('WORLDENGINE_FFMPEG') or '').strip()
+    if env_ff and os.path.isfile(env_ff):
+        return env_ff
+    try:
+        settings_p = Path(__file__).resolve().parents[5] / 'adapter/settings.json'
+        if settings_p.is_file():
+            cfg_ff = ((json.loads(settings_p.read_text(encoding='utf-8')).get('paths') or {}).get('ffmpeg') or '').strip()
+            if cfg_ff and os.path.isfile(cfg_ff):
+                return cfg_ff
+    except Exception:
+        pass
+    return shutil.which('ffmpeg')
+
+
+def _transcode_mp4_to_h264(video_path: str | Path) -> None:
+    """Re-encode OpenCV mp4v output to browser-compatible H.264 (avc1 + yuv420p + faststart)."""
+    vp = Path(video_path)
+    if not vp.is_file() or vp.stat().st_size == 0:
+        return
+    ffmpeg_bin = _resolve_ffmpeg_bin()
+    if not ffmpeg_bin:
+        return
+    tmp_p = vp.with_suffix('.h264_tmp.mp4')
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg_bin, '-y', '-loglevel', 'error',
+                '-i', str(vp),
+                '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2',
+                '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '24',
+                '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-an',
+                str(tmp_p),
+            ],
+            capture_output=True,
+            timeout=60,
+        )
+        if proc.returncode == 0 and tmp_p.is_file() and tmp_p.stat().st_size > 0:
+            os.replace(str(tmp_p), str(vp))
+    except Exception:
+        pass
+    finally:
+        if tmp_p.exists():
+            try:
+                tmp_p.unlink()
+            except OSError:
+                pass
 
 class SceneDataSaver():
     def __init__(self, path=None):
@@ -261,6 +314,7 @@ class BEV_visualizer():
         for frame in frames:
             writer.write(frame)
         writer.release()
+        _transcode_mp4_to_h264(video_path)
     
     def clear(self):
         self.images = []
@@ -364,6 +418,7 @@ class Video_visualizer():
 
         finally:
             video_writer.release()
+            _transcode_mp4_to_h264(output_path)
             print(f"Video saved to {output_path}")
 
 def get_current_lane(agent, map):

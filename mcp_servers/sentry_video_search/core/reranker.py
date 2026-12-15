@@ -25,7 +25,7 @@ from .config import SearchConfig
 from .api_settings import request_json
 
 
-MAX_VIDEO_CANDIDATES = 4
+MAX_VIDEO_CANDIDATES = 5
 MAX_RERANK_VIDEO_BYTES = 50_000 * 1024
 
 
@@ -109,9 +109,15 @@ def _delete(url: str, settings: tuple[str, str, str, str, str, str]) -> None:
         raise RuntimeError(f"OSS cleanup failed ({response.status_code}): {response.text[:300]}")
 
 
-def rerank_hits(requirement: str, hits: list[dict[str, Any]], *, run_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Rerank up to four recalled local video chunks using direct video input."""
-    candidates = hits[:MAX_VIDEO_CANDIDATES]
+def rerank_hits(
+    requirement: str,
+    hits: list[dict[str, Any]],
+    *,
+    run_dir: Path,
+    max_candidates: int = MAX_VIDEO_CANDIDATES,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Rerank up to MAX_VIDEO_CANDIDATES recalled local video chunks using direct video input."""
+    candidates = hits[:max(1, min(int(max_candidates), MAX_VIDEO_CANDIDATES))]
     if not candidates:
         raise ValueError("Cannot rerank an empty candidate list")
     from .api_settings import get_profile

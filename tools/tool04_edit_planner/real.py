@@ -2,26 +2,49 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as futures_wait
 import json
 import math
+import os
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
-from time import perf_counter
+from time import monotonic, perf_counter
 from uuid import uuid4
 
 from mcp_servers.scene_editing.adapter.schemas import AttackInput
 from tools.llm_runtime import parse_json_object, validation_details
 from tools.tool01_failure_analyzer.visual_check import _yaw_text
 from common.baseline_sim import read_baseline_pdm_score, resolve_baseline_frames_path
+from common.editable_tracks import editable_existing_vehicle_tracks
+from common.scene_catalog import infer_conflict_role, derive_query_profile
+from common.scene_experience import EXPERIENCE_ENV_VAR, record_unsuitable
 from common.scene_pool import get_pdm_failure_threshold
-from .schemas import Input, Output
+from .cam_f0_strip import render_cam_f0_strip
+from .schemas import EditBranch, Input, Output, SceneUnderstanding
+from .v2_planner import build_v2_prompt, parse_v2_decision, resolve_and_build_branches
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 STRUCTURE_SCRIPT = PROJECT_ROOT / "tools/tool01_failure_analyzer/structure_facts.py"
 RECORDS_ROOT = PROJECT_ROOT / "logs/tool04_edit_planner"
 EVAL_WINDOW_S = (1.5, 7.5)
 GIS_TIMEOUT_S = 180
+DEFAULT_SOFT_SEARCH_RADIUS_M = 8.0
+
+
+def _env_flag(name: str, default: bool = True) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in ("0", "false", "off", "no")
+
+
+def _resolve_v2_flags(data: Input) -> dict[str, bool]:
+    return {
+        "ego_up": bool(data.enable_ego_up) if data.enable_ego_up is not None else _env_flag("ADAGENT_TOOL04_EGO_UP", True),
+        "smart_anchors": bool(data.enable_smart_anchors) if data.enable_smart_anchors is not None else _env_flag("ADAGENT_TOOL04_SMART_ANCHORS", True),
+        "cam_f0": bool(data.enable_cam_f0) if data.enable_cam_f0 is not None else _env_flag("ADAGENT_TOOL04_CAM_F0", True),
+    }
 
 
 def _gis_python() -> str | None:
@@ -32,26 +55,42 @@ def _gis_python() -> str | None:
     return None
 
 
-def _render_retrieved_bev(frames_path: Path, run_dir: Path, sample_root: Path | None = None) -> dict:
+def _render_retrieved_bev(
+    frames_path: Path,
+    run_dir: Path,
+    sample_root: Path | None = None,
+    *,
+    label_tracks: set[str] | None = None,
+    ego_up: bool = True,
+    sample_anchors: bool = True,
+    preferred_role: str | None = None,
+) -> dict:
     interpreter = _gis_python()
     if interpreter is None:
         return {"ok": False, "reason": "GIS/simulator Python interpreter is not available to render retrieved BEV."}
     out_bev = run_dir / "retrieved_bev.png"
     out_traj = run_dir / "retrieved_trajectories.json"
+    cmd = [
+        interpreter, str(STRUCTURE_SCRIPT),
+        "--frames-json", str(frames_path),
+        "--out-bev", str(out_bev),
+        "--out-traj", str(out_traj),
+        "--margin-m", "35.0",
+        "--max-frames", "16",
+        "--highlight-placeable-lanes",
+    ]
+    if sample_root is not None:
+        cmd.extend(["--sample-root", str(sample_root)])
+    if label_tracks:
+        cmd.extend(["--label-tracks", ",".join(sorted(label_tracks))])
+    if ego_up:
+        cmd.append("--ego-up")
+    if sample_anchors:
+        cmd.append("--sample-anchors")
+    if preferred_role:
+        cmd.extend(["--preferred-role", str(preferred_role)])
     try:
-        completed = subprocess.run(
-            [
-                interpreter, str(STRUCTURE_SCRIPT),
-                "--frames-json", str(frames_path),
-                "--out-bev", str(out_bev),
-                "--out-traj", str(out_traj),
-                "--margin-m", "35.0",
-                "--max-frames", "16",
-                "--highlight-placeable-lanes",
-                *(["--sample-root", str(sample_root)] if sample_root is not None else []),
-            ],
-            capture_output=True, text=True, timeout=GIS_TIMEOUT_S,
-        )
+        completed = subprocess.run(cmd, capture_output=True, text=True, timeout=GIS_TIMEOUT_S)
     except (OSError, subprocess.TimeoutExpired) as error:
         return {"ok": False, "reason": f"retrieved BEV renderer failed ({type(error).__name__})"}
     if completed.returncode != 0 or not completed.stdout.strip():
@@ -67,7 +106,8 @@ def _render_retrieved_bev(frames_path: Path, run_dir: Path, sample_root: Path | 
 
 
 def _data_url(path: Path) -> str:
-    return "data:image/png;base64," + base64.b64encode(path.read_bytes()).decode("ascii")
+    mime = "image/jpeg" if path.suffix.lower() in (".jpg", ".jpeg") else "image/png"
+    return f"data:{mime};base64," + base64.b64encode(path.read_bytes()).decode("ascii")
 
 
 def _lane_pose_text(lat_m, yaw_deg) -> str:
@@ -85,7 +125,13 @@ def _lane_pose_text(lat_m, yaw_deg) -> str:
     return "/".join(parts)
 
 
-def _build_dual_bev_prompt(data: Input, rendered: dict, ego_traj_source: str = "policy_simulation") -> str:
+def _build_dual_bev_prompt(
+    data: Input,
+    rendered: dict,
+    ego_traj_source: str = "policy_simulation",
+    *,
+    editable_nearby: list[dict] | None = None,
+) -> str:
     scenario = data.scenario_result
     cand = data.candidate
     fc = scenario.failure_context
@@ -134,27 +180,89 @@ def _build_dual_bev_prompt(data: Input, rendered: dict, ego_traj_source: str = "
         f"位移{ek2['displacement_m']:.1f}m，全程{_yaw_text(ek2['yaw_change_deg'])}，"
         f"末段1秒{_yaw_text(ek2.get('tail_yaw_deg', 0.0))}"
     )
-    ahead = rendered.get("nearby_vehicles") or []
+    is_edit_existing = (
+        data.scenario_result.failure_context.failure_driver not in ("departure_ego_only", "collision_non_vehicle")
+        and cand.asset_requirement is None
+    )
+    ahead = editable_nearby if (is_edit_existing and editable_nearby is not None) else (rendered.get("nearby_vehicles") or [])
     behind_cnt = int(rendered.get("behind_only_count") or 0)
+    expected_role_hint = None
+    if is_edit_existing:
+        try:
+            expected_role_hint = infer_conflict_role({
+                "failure": {
+                    **fc.model_dump(mode="json"),
+                    "other_behavior": cand.attack_edit_strategy or "",
+                    "summary": scenario.target_scene,
+                },
+                "kinematics": data.scenario_result.kinematics,
+            })
+        except Exception:
+            expected_role_hint = None
+
+    def _role_heading_tag(rel_deg: float | None, role: str | None) -> str:
+        if rel_deg is None or not role:
+            return ""
+        ad = abs(float(rel_deg))
+        if role == "oncoming":
+            if ad >= 120.0:
+                return " [方向吻合-对向推荐]"
+            if ad <= 60.0:
+                return " [同向-不可强行掉头改对向]"
+            return " [斜向-慎选]"
+        if role in ("lead_vehicle", "adjacent_cut_in"):
+            if ad <= 45.0:
+                return " [方向吻合-同向推荐]"
+            if ad >= 120.0:
+                return " [对向-不可强行掉头改同向]"
+            return " [斜向-慎选]"
+        if role == "crossing":
+            if 40.0 <= ad <= 140.0:
+                return " [方向吻合-交叉推荐]"
+            return " [非交叉向-慎选]"
+        return ""
+
     if ahead:
         actor_lines = []
-        for v in ahead[:6]:
+        limit_n = 10 if is_edit_existing else 6
+        for v in ahead[:limit_n]:
             vk = v.get("kinematics") or {}
             sz = v.get("size_m") or [4.5, 2.0, 1.6]
             v0, v1 = vk.get("speed_start_mps", 0.0), vk.get("speed_violation_mps", 0.0)
             mtxt = "静止" if vk.get("is_stationary") else f"速度{v0:.1f}→{v1:.1f}m/s"
-            actor_lines.append(f"  - {v['vehicle']} (track={v['track'][:8]}): 长{sz[0]:.1f}m，最近间距{v['min_distance_m']}m，{mtxt}")
+            pos_bits = []
+            lo0, la0 = v.get("rel_lon_at_start_m"), v.get("rel_lat_at_start_m")
+            if isinstance(lo0, (int, float)) and isinstance(la0, (int, float)):
+                fb = f"前{abs(lo0):.1f}m" if lo0 >= 0 else f"后{abs(lo0):.1f}m"
+                lr = "居中" if abs(la0) < 0.5 else (f"偏左{abs(la0):.1f}m" if la0 > 0 else f"偏右{abs(la0):.1f}m")
+                pos_bits.append(f"t=0相对自车{fb}{lr}")
+            ry = v.get("relative_heading_at_violation_deg")
+            if isinstance(ry, (int, float)):
+                pos_bits.append(f"相对航向{float(ry):+.0f}°")
+            pos_txt = ("，" + "，".join(pos_bits)) if pos_bits else ""
+            htag = _role_heading_tag(ry if isinstance(ry, (int, float)) else None, expected_role_hint) if is_edit_existing else ""
+            actor_lines.append(f"  - {v['vehicle']} (track={v['track'][:8]}): 长{sz[0]:.1f}m，最近间距{v['min_distance_m']}m，{mtxt}{pos_txt}{htag}")
         actors2_txt = "\n" + "\n".join(actor_lines) + (f"\n  （另有{behind_cnt}辆车位于起点后方，不占前方车道）" if behind_cnt else "")
     else:
         actors2_txt = f"无（0辆；另有{behind_cnt}辆车均位于自车起点后方，不占用前方及对向车道）"
 
-    asset_txt = "null（不新增车辆）"
+    asset_txt = "null（编辑既有真实3DGS车辆，不新增车辆）" if is_edit_existing else "null（不新增车辆）"
     if cand.asset_requirement is not None:
         asset_txt = json.dumps({
             "reference_asset": cand.asset_requirement.model_dump(mode="json"),
             "explicit_vehicle_class": data.vehicle_catalog_class,
             "scope": "参考车型和尺寸用于理解原场景；仅显式车型是约束。实际资产由工具⑤根据道路校验选择。",
         }, ensure_ascii=False)
+    mem_block = ""
+    if data.memory_hints:
+        cleaned_hints = [str(h).strip() for h in data.memory_hints if str(h).strip()][:2]
+        if cleaned_hints:
+            mem_block = "\n【历史记忆参考（软约束）】\n" + "\n".join(f"- {h}" for h in cleaned_hints) + "\n"
+    edit_existing_rule = (
+        "\n6. 【edit_existing 既有车编辑专项规则】：本轮操作为**编辑图2中已有真实3DGS刚体车（蓝色高亮并带 V1..Vn 编号标签）**，绝不新增车辆。"
+        "工具⑤严格禁止将既有车跨车道横移（>1.5m）或大幅掉头（>20°），因此只能挑选当前所在车道方向本来就与图1冲突角色吻合（优先选标有[方向吻合-推荐]）的既有车，将其编号（如 \"V1\"）填入 target_vehicle_id，"
+        "并将 adapted_plan.attack_plans 设为 null；若列表中没有任何航向与车道相符的既有车（例如需要对向车但候选车都是同向/背向，或被隔离带隔开/距离过远），直接判 suitability=\"unsuitable\" 换底场景。"
+    ) if is_edit_existing else ""
     return (
         "你是自动驾驶对抗场景编辑规划员（Tool04）。你会同时收到两张同款配色的 BEV 图：\n"
         "- 【图1：原危险失败场景仿真 BEV】（亮品红为前 1.5s 历史段，橙色为 1.5s 后闭环仿真轨迹，亮红粗框为首次违规帧，蓝色为原场景他车；车身每 2 帧抽样绘制、不标文字标号，黑色箭头指示车头方向）。\n"
@@ -174,7 +282,7 @@ def _build_dual_bev_prompt(data: Input, rendered: dict, ego_traj_source: str = "
         f"- 源场景总帧数：{rendered['frame_count']} 帧；标准评测窗：0..{rendered['eval_duration_s']}s（共 {rendered['eval_frames']} 帧，2Hz）\n"
         f"- 新场景自车运动：{ego2_txt}\n"
         "- 图2坐标网格：以自车起点(t=0)为(0,0)，主网格10m，虚线网格5m，请直接从图2网格读取坐标。\n"
-        f"- 自车前方及对向区域既有车辆：{actors2_txt}\n\n"
+        f"- {'可编辑既有3DGS车辆（24帧完整观测且具独立刚体子模型，图2中已标蓝并标注编号）' if is_edit_existing else '自车前方及对向区域既有车辆'}：{actors2_txt}\n{mem_block}\n"
         "【输出 JSON 格式（严格只含以下字段）】\n"
         "{\n"
         "  \"suitability\": \"ready | unsuitable\",\n"
@@ -202,6 +310,7 @@ def _build_dual_bev_prompt(data: Input, rendered: dict, ego_traj_source: str = "
         "给出定性编辑思路，有目标车时独立读出 3 个起点，每组只写 start_xy 和 rationale，说明合法流向如何构成该交互。具体相遇点、速度和切入幅度由工具5求解，保持自然的浅度压线。\n"
         "4. 逐点读图（严禁等差数列外推）：每个 start_xy 必须独立盯着图2的 5m/10m 网格读取！所有 start_xy 必须**直接落在图2的亮青色实线上**（亮青色线即已有有效路面高程的合法车道中心线，深青箭头表示行驶方向），严禁落到没有青色高亮覆盖的空白/远端无高程段或浅灰马路外；3 个起点沿来车方向依次布置在近/中/远上游段（彼此拉开间距，且距自车初始位置（亮品红前 1.5s 段）至少 8m 以上）。\n"
         "5. 若判 ready，checks 三项必须全为 pass，有目标车时 target_window_s 给出参考冲突时段（建议落在 [3.0, 7.5] 秒内，留足接管后反应时间；该字段仅作定性参考，不锁死工具5的求解窗口）；若判 unsuitable，adapted_plan、target_window_s、target_vehicle_id 必须为 null。"
+        + edit_existing_rule
     )
 
 
@@ -300,10 +409,22 @@ def _load_road_height_checker(sample_root: Path):
                         return False
             return True
 
-        def footprint_ok(wx: float, wy: float) -> bool:
-            # Align with Tool 05: only require the vehicle center point to have valid road height
+        def footprint_ok(wx: float, wy: float, ux: float | None = None, uy: float | None = None) -> bool:
             hx, hy = wx - recon_x, wy - recon_y
-            return has_bilinear(hx, hy)
+            if not has_bilinear(hx, hy):
+                return False
+            # Align with ~4.8m x 2.0m car footprint so corner road-height gaps fail before Tool 05
+            if ux is not None and uy is not None:
+                lx, ly = -uy, ux
+                offsets = (
+                    (2.0 * ux + 0.9 * lx, 2.0 * uy + 0.9 * ly),
+                    (2.0 * ux - 0.9 * lx, 2.0 * uy - 0.9 * ly),
+                    (-2.0 * ux + 0.9 * lx, -2.0 * uy + 0.9 * ly),
+                    (-2.0 * ux - 0.9 * lx, -2.0 * uy - 0.9 * ly),
+                )
+            else:
+                offsets = ((1.5, 1.5), (1.5, -1.5), (-1.5, 1.5), (-1.5, -1.5))
+            return all(has_bilinear(hx + dx, hy + dy) for dx, dy in offsets)
 
         return footprint_ok
     except Exception:
@@ -359,11 +480,11 @@ def _check_attack_plans_geometry(frames_path: Path, plans: list[dict], rendered:
         if min(math.hypot(sx - ex, sy - ey) for ex, ey in ego[:3]) < 8.0:
             issues.append(f"{label} 距离自车初始位置 E0..E2 不足 8m。")
             continue
-        if rhm_ok is not None and not rhm_ok(ox + sx, oy + sy):
-            issues.append(f"{label} 中心无有效路面高程，请移到亮青色车道的有效段。")
-            continue
         px, py = point
         ux, uy = direction
+        if rhm_ok is not None and not rhm_ok(ox + sx, oy + sy, ux, uy):
+            issues.append(f"{label} 车体四角或中心超出有效路面高程（road_height_map）覆盖区，请沿亮青色车道向靠近主路/路口内侧移动起点。")
+            continue
         # A coarse grid read between opposite lanes cannot establish which flow was selected.
         if any(
             gap <= min(2.2, lane_gap + 0.75) and ux * other_dir[0] + uy * other_dir[1] < -0.5
@@ -440,6 +561,109 @@ def _check_attack_plans_geometry(frames_path: Path, plans: list[dict], rendered:
                     continue
         ok_points.append(label)
     return issues, ok_points
+
+
+_SEMANTIC_DIRECTION_MARKERS = (
+    "非对向来车",
+    "两条反向车道",
+    "疑似落在了对向或横向车道",
+    "持续远离自车未来轨迹",
+)
+_GEOMETRIC_SNAP_MARKERS = (
+    "road_height_map",
+    "超过 2.2m",
+    "不足 8m",
+)
+
+
+def _sample_lane_polyline(lane: list, step_m: float = 1.5) -> list[tuple[float, float]]:
+    pts: list[tuple[float, float]] = []
+    for (ax, ay), (bx, by) in zip(lane, lane[1:]):
+        dx, dy = float(bx) - float(ax), float(by) - float(ay)
+        length = math.hypot(dx, dy)
+        if length < 1e-6:
+            continue
+        n = max(1, int(math.ceil(length / step_m)))
+        for i in range(n + 1):
+            frac = i / n
+            pts.append((float(ax) + frac * dx, float(ay) + frac * dy))
+    return pts
+
+
+def _snap_geometric_anchors_locally(
+    frames_path: Path,
+    plans: list[dict],
+    rendered: dict,
+    role: str,
+    *,
+    scene_dir: Path | None = None,
+    max_radius_m: float = 14.0,
+) -> tuple[list[dict], int]:
+    """Snap minor geometry/coverage misses (road_height_map edge, >2.2m centerline offset, <8m from ego)
+    onto the nearest verified same-role centerline point without spending an extra VLM self-check call.
+    Never silently overrides wrong-direction or opposite-lane ambiguity errors.
+    """
+    lanes = [lane for lane in (rendered.get("placeable_lanes") or []) if len(lane) >= 2]
+    if not lanes or not plans:
+        return plans, 0
+    lane_segments = [list(zip(lane, lane[1:])) for lane in lanes]
+    occupied: list[tuple[float, float]] = []
+    updated = [dict(item) if isinstance(item, dict) else item for item in plans]
+    status_flags: list[tuple[bool, list[str]]] = []
+
+    for item in updated:
+        if not isinstance(item, dict):
+            status_flags.append((False, []))
+            continue
+        it_issues, it_ok = _check_attack_plans_geometry(frames_path, [item], rendered, role, scene_dir=scene_dir)
+        is_ok = (not it_issues) and bool(it_ok)
+        status_flags.append((is_ok, it_issues))
+        if is_ok and isinstance(item.get("start_xy"), list) and len(item["start_xy"]) == 2:
+            occupied.append((float(item["start_xy"][0]), float(item["start_xy"][1])))
+
+    snapped_count = 0
+    for idx, (is_ok, it_issues) in enumerate(status_flags):
+        if is_ok or not it_issues:
+            continue
+        joined = " ".join(it_issues)
+        if any(m in joined for m in _SEMANTIC_DIRECTION_MARKERS):
+            continue
+        if not any(m in joined for m in _GEOMETRIC_SNAP_MARKERS):
+            continue
+        item = updated[idx]
+        st = item.get("start_xy") if isinstance(item, dict) else None
+        if not (isinstance(st, list) and len(st) == 2 and all(isinstance(v, (int, float)) for v in st)):
+            continue
+        sx, sy = float(st[0]), float(st[1])
+
+        # Prefer snapping along the exact same nearest lane polyline first when sliding inward
+        # for road_height_map or ego-distance clearance; fall back to nearby lanes for >2.2m misses.
+        matches = [_nearest_segment((sx, sy), segs) for segs in lane_segments]
+        nearest_li = min(range(len(matches)), key=lambda i: matches[i][0])
+        search_order = [nearest_li] if ("road_height_map" in joined or "不足 8m" in joined) else list(range(len(lanes)))
+        radius = max_radius_m if ("road_height_map" in joined or "不足 8m" in joined) else min(8.0, max_radius_m)
+
+        candidates: list[tuple[float, float, float]] = []
+        for li in search_order:
+            for cx, cy in _sample_lane_polyline(lanes[li], step_m=1.5):
+                d = math.hypot(cx - sx, cy - sy)
+                if d <= radius:
+                    candidates.append((d, cx, cy))
+        candidates.sort(key=lambda t: t[0])
+
+        for _, cx, cy in candidates:
+            if any(math.hypot(cx - ox, cy - oy) < 2.5 for ox, oy in occupied):
+                continue
+            cand_xy = [round(cx, 1), round(cy, 1)]
+            probe = {**item, "start_xy": cand_xy}
+            p_issues, p_ok = _check_attack_plans_geometry(frames_path, [probe], rendered, role, scene_dir=scene_dir)
+            if not p_issues and p_ok:
+                updated[idx] = probe
+                occupied.append((cand_xy[0], cand_xy[1]))
+                snapped_count += 1
+                break
+
+    return updated, snapped_count
 
 
 def _render_self_check_overlay(frames_path: Path, plans: list[dict], out_path: Path, sample_root: Path | None = None) -> Path | None:
@@ -646,56 +870,525 @@ def _parse_vlm_decision(raw: str, single_vehicle: bool) -> dict:
         answer["adapted_plan"] = None
         answer["target_window_s"] = None
         answer["target_vehicle_id"] = None
+        checks = answer.get("checks")
+        if not isinstance(checks, dict):
+            checks = {"road": "unknown", "lanes": "unknown", "space": "fail"}
+        else:
+            checks = {
+                k: (checks.get(k) if checks.get(k) in ("pass", "fail", "unknown") else "unknown")
+                for k in ("road", "lanes", "space")
+            }
+            if "fail" not in checks.values():
+                checks["space"] = "fail"
+        answer["checks"] = checks
+        if not (isinstance(answer.get("retrieval_suggestion"), str) and answer["retrieval_suggestion"].strip()):
+            answer["retrieval_suggestion"] = "白天城市道路，符合原失败场景车道拓扑与交互条件"
+        if not (isinstance(answer.get("reasons"), list) and any(isinstance(r, str) and r.strip() for r in answer["reasons"])):
+            answer["reasons"] = ["VLM判定当前底场景不满足目标交互条件。"]
     return answer
 
 
-def _evaluate_one(data: Input, run_dir: Path, llm_client=None) -> tuple[dict, str]:
+def _fast_topology_precheck(
+    frames_path: Path,
+    rendered: dict,
+    role: str | None,
+    scene_dir: Path | None,
+) -> tuple[bool, list[str]]:
+    """Verify at least one sampled placeable-lane point satisfies role geometry before calling VLM."""
+    lanes = rendered.get("placeable_lanes")
+    if not role or role not in ("oncoming", "crossing", "adjacent_cut_in", "lead_vehicle", "stationary"):
+        return True, []
+    if not isinstance(lanes, list) or not lanes:
+        return True, []
+
+    sampled: list[dict] = []
+    for lane in lanes:
+        if not isinstance(lane, list) or len(lane) < 2:
+            continue
+        idxs = sorted({0, len(lane) // 2, len(lane) - 1, *range(0, len(lane), 4)})
+        for i in idxs:
+            pt = lane[i]
+            if isinstance(pt, (list, tuple)) and len(pt) == 2:
+                sampled.append({"start_xy": [float(pt[0]), float(pt[1])]})
+    if not sampled:
+        return True, []
+    try:
+        _, ok_points = _check_attack_plans_geometry(frames_path, sampled, rendered, role, scene_dir=scene_dir)
+    except Exception:
+        return True, []
+    if ok_points:
+        return True, []
+    return False, [
+        f"快速拓扑预检：已扫描 {len(sampled)} 个有效高程车道点，均不满足冲突角色 {role} 的方向或接管安全距离约束。"
+    ]
+
+
+def _should_record_experience(data: Input) -> bool:
+    if os.getenv(EXPERIENCE_ENV_VAR):
+        return True
+    tok = data.scene_ref.scene_token.strip().split("-")[-1]
+    return (PROJECT_ROOT / "data" / "navtrain_ep_per1" / "samples" / tok).is_dir()
+
+
+def _record_unsuitable_if_real(data: Input, decision: dict, *, fast_precheck: bool = False) -> None:
+    if not _should_record_experience(data):
+        return
+    try:
+        fa_like = {
+            "token": data.scene_ref.scene_token,
+            "failure": data.scenario_result.failure_context.model_dump(mode="json"),
+            "kinematics": data.scenario_result.kinematics,
+        }
+        qp = derive_query_profile(fa_like)
+        if data.scenario_result.failure_context.failure_driver not in ("departure_ego_only", "collision_non_vehicle") and data.candidate.asset_requirement is None:
+            qp["operation"] = "edit_existing"
+            qp["need_clear_space"] = False
+        if isinstance(decision.get("adapted_plan"), dict) and decision["adapted_plan"].get("conflict_role"):
+            qp["conflict_role"] = decision["adapted_plan"]["conflict_role"]
+        record_unsuitable(
+            data.scene_ref.scene_token,
+            qp,
+            checks=decision.get("checks"),
+            reasons=decision.get("reasons"),
+            fast_precheck=fast_precheck,
+        )
+    except Exception:
+        pass
+
+
+def _evaluate_one(data: Input, run_dir: Path, llm_client=None, *, key_slot: int | None = None) -> tuple[dict, str]:
+    run_dir.mkdir(parents=True, exist_ok=True)
     ref = data.scene_ref
+    flags = _resolve_v2_flags(data)
+    is_corner_case = data.mode == "corner_case"
+
     missing = []
     if data.retrieval_result.mode == "mock":
         missing.append("Mock retrieval does not establish a real source scene")
     frames_path = Path(ref.frames_path).expanduser()
     if not frames_path.is_file():
         missing.append(f"Missing scene annotations: {frames_path}")
-    if not Path(ref.cameras_path).expanduser().is_file():
+    cameras_path = Path(ref.cameras_path).expanduser()
+    if not cameras_path.is_file():
         missing.append(f"Missing camera metadata: {ref.cameras_path}")
-    source_bev = Path(str(data.scenario_result.source_bev_image or ""))
-    if not source_bev.is_file():
-        missing.append(f"Missing Tool01 source BEV image: {data.scenario_result.source_bev_image!r}")
+    source_bev_raw = data.scenario_result.source_bev_image
+    source_bev = Path(str(source_bev_raw)) if source_bev_raw else None
+    if not is_corner_case and (source_bev is None or not source_bev.is_file()):
+        missing.append(f"Missing Tool01 source BEV image: {source_bev_raw!r}")
     if missing:
         return ({
+            "mode": data.mode,
             "suitability": "needs_information",
             "reasons": missing,
             "checks": {"road": "unknown", "lanes": "unknown", "space": "unknown"},
             "target_window_s": None,
             "adapted_plan": None,
+            "scene_understanding": None,
+            "branches": None,
             "retrieval_suggestion": None,
             "retrieved_bev_image": None,
+            "cam_f0_strip_image": None,
             "attack_input": None,
             "evidence": {"missing_resources": missing},
         }, "none")
 
+    single_vehicle = (not is_corner_case) and (
+        data.scenario_result.failure_context.failure_driver in ("departure_ego_only", "collision_non_vehicle")
+    )
+    if single_vehicle:
+        op_scope = "ego_only"
+    elif data.operation == "auto_multi" or (is_corner_case and data.operation is None):
+        op_scope = "auto_multi"
+    elif data.operation == "edit_existing" or (data.operation is None and data.candidate.asset_requirement is None):
+        op_scope = "edit_existing"
+    else:
+        op_scope = "add_vehicle"
+    is_edit_existing = op_scope == "edit_existing"
+
+    avoid_tracks = {str(t).strip() for t in (data.avoid_existing_tracks or ()) if str(t).strip()}
+    sample_root = frames_path.parent.parent
+    editable_tracks: set[str] | None = None
+    if op_scope in ("auto_multi", "edit_existing"):
+        editable_tracks = editable_existing_vehicle_tracks(sample_root, frames_path)
+        if editable_tracks is not None and avoid_tracks:
+            editable_tracks = editable_tracks - avoid_tracks
+
+    expected_role = None
+    if not single_vehicle and not is_corner_case:
+        try:
+            expected_role = infer_conflict_role({
+                "failure": {
+                    **data.scenario_result.failure_context.model_dump(mode="json"),
+                    "other_behavior": data.candidate.attack_edit_strategy or "",
+                    "summary": data.scenario_result.target_scene,
+                },
+                "kinematics": data.scenario_result.kinematics,
+            })
+        except Exception:
+            expected_role = None
+
     baseline_sim_frames = resolve_baseline_frames_path(ref.scene_token)
     planning_frames_path = baseline_sim_frames or frames_path
     ego_traj_source = "policy_simulation" if baseline_sim_frames is not None else "recorded_replay"
-    rendered = _render_retrieved_bev(planning_frames_path, run_dir, sample_root=frames_path.parent.parent)
+    rendered = _render_retrieved_bev(
+        planning_frames_path,
+        run_dir,
+        sample_root=sample_root,
+        label_tracks=editable_tracks if op_scope in ("auto_multi", "edit_existing") else None,
+        ego_up=flags["ego_up"],
+        sample_anchors=(flags["smart_anchors"] and op_scope in ("auto_multi", "add_vehicle")),
+        preferred_role=expected_role,
+    )
     if not rendered.get("ok"):
         reason = rendered["reason"]
         return ({
+            "mode": data.mode,
             "suitability": "needs_information",
             "reasons": [reason],
             "checks": {"road": "unknown", "lanes": "unknown", "space": "unknown"},
             "target_window_s": None,
             "adapted_plan": None,
+            "scene_understanding": None,
+            "branches": None,
             "retrieval_suggestion": None,
             "retrieved_bev_image": None,
+            "cam_f0_strip_image": None,
             "attack_input": None,
             "evidence": {"render_error": reason},
         }, "none")
 
+    all_nearby = list(rendered.get("nearby_vehicles") or [])
+    editable_nearby: list[dict] = []
+    if op_scope in ("auto_multi", "edit_existing"):
+        if editable_tracks is not None:
+            editable_nearby = [v for v in all_nearby if v.get("track") in editable_tracks]
+        else:
+            editable_nearby = [v for v in all_nearby if v.get("track") not in avoid_tracks]
+    anchors = list(rendered.get("anchors") or [])
+    has_anchors_key = "anchors" in rendered
+
+    # Render optional CAM_F0 3-frame video strip with 2D projected V1..Vn and A1..An
+    cam_meta = None
+    cam_strip_path: str | None = None
+    if flags["cam_f0"] and not single_vehicle:
+        cam_meta = render_cam_f0_strip(
+            sample_root=sample_root,
+            frames_path=frames_path,
+            cameras_path=cameras_path,
+            out_path=run_dir / "cam_f0_strip.jpg",
+            vehicles=all_nearby if op_scope in ("auto_multi", "edit_existing") else None,
+            anchors=anchors if op_scope in ("auto_multi", "add_vehicle") else None,
+        )
+        if cam_meta and cam_meta.get("strip_path"):
+            cam_strip_path = str(cam_meta["strip_path"])
+
+    use_v2_flow = (
+        (not single_vehicle)
+        and (
+            is_corner_case
+            or op_scope == "auto_multi"
+            or (flags["smart_anchors"] and (has_anchors_key or rendered.get("bev_frame") == "ego_up"))
+        )
+    )
+
+    # ------------------------------------------------------------------ 0-LLM fast prechecks
+    if is_edit_existing and not editable_nearby:
+        pre_reasons = [
+            "快速既有车预检：当前底场景前方/附近不存在同时满足24帧完整观测且含独立3DGS刚体子模型的可编辑车辆（或候选车已命中历史失败黑名单）。"
+        ]
+        suggestion = "白天城市道路，前方或相邻车道有真实同向或对向行驶车辆"
+        decision = {
+            "suitability": "unsuitable",
+            "checks": {"road": "pass", "lanes": "pass", "space": "fail"},
+            "reasons": pre_reasons,
+            "target_window_s": None,
+            "target_vehicle_id": None,
+            "adapted_plan": None,
+            "retrieval_suggestion": suggestion,
+        }
+        _record_unsuitable_if_real(data, decision, fast_precheck=True)
+        return ({
+            "mode": data.mode,
+            "suitability": "unsuitable",
+            "reasons": pre_reasons,
+            "checks": decision["checks"],
+            "target_window_s": None,
+            "adapted_plan": None,
+            "scene_understanding": None,
+            "branches": None,
+            "retrieval_suggestion": suggestion,
+            "retrieved_bev_image": rendered["bev_image"],
+            "cam_f0_strip_image": cam_strip_path,
+            "attack_input": None,
+            "evidence": {
+                "source_bev_image": str(source_bev) if source_bev else None,
+                "retrieved_bev_image": rendered["bev_image"],
+                "cam_f0_strip_image": cam_strip_path,
+                "ego_trajectory_source": ego_traj_source,
+                "baseline_frames_path": str(baseline_sim_frames) if baseline_sim_frames else None,
+                "retrieved_trajectories": rendered["trajectories_path"],
+                "eval_frames": rendered["eval_frames"],
+                "ahead_or_side_vehicle_count": len(all_nearby),
+                "editable_3dgs_vehicle_count": 0,
+                "behind_only_vehicle_count": int(rendered.get("behind_only_count") or 0),
+                "ego_speed_alignment": _compute_ego_speed_alignment(data, rendered, planning_frames_path, single_vehicle),
+                "fast_precheck_rejected": True,
+                "fast_precheck_role": "edit_existing_no_editable_3dgs_vehicle",
+                "v2_features": {**flags, "use_v2_flow": use_v2_flow, "op_scope": op_scope, "llm_calls": 0},
+            },
+        }, "fast_precheck")
+
+    if op_scope == "auto_multi" and not editable_nearby and has_anchors_key and not anchors:
+        pre_reasons = [
+            "快速综合预检：当前底场景既无可用的24帧独立3DGS可编辑车，也未在合法高程可行驶车道上采样到可放置锚点。"
+        ]
+        suggestion = "白天城市多车道或路口道路，高程覆盖完整且视野清晰"
+        decision = {
+            "suitability": "unsuitable",
+            "checks": {"road": "pass", "lanes": "fail", "space": "fail"},
+            "reasons": pre_reasons,
+            "target_window_s": None,
+            "target_vehicle_id": None,
+            "adapted_plan": None,
+            "retrieval_suggestion": suggestion,
+        }
+        _record_unsuitable_if_real(data, decision, fast_precheck=True)
+        return ({
+            "mode": data.mode,
+            "suitability": "unsuitable",
+            "reasons": pre_reasons,
+            "checks": decision["checks"],
+            "target_window_s": None,
+            "adapted_plan": None,
+            "scene_understanding": None,
+            "branches": None,
+            "retrieval_suggestion": suggestion,
+            "retrieved_bev_image": rendered["bev_image"],
+            "cam_f0_strip_image": cam_strip_path,
+            "attack_input": None,
+            "evidence": {
+                "source_bev_image": str(source_bev) if source_bev else None,
+                "retrieved_bev_image": rendered["bev_image"],
+                "cam_f0_strip_image": cam_strip_path,
+                "ego_trajectory_source": ego_traj_source,
+                "baseline_frames_path": str(baseline_sim_frames) if baseline_sim_frames else None,
+                "retrieved_trajectories": rendered["trajectories_path"],
+                "eval_frames": rendered["eval_frames"],
+                "ahead_or_side_vehicle_count": len(all_nearby),
+                "editable_3dgs_vehicle_count": 0,
+                "anchor_count": 0,
+                "behind_only_vehicle_count": int(rendered.get("behind_only_count") or 0),
+                "ego_speed_alignment": _compute_ego_speed_alignment(data, rendered, planning_frames_path, single_vehicle),
+                "fast_precheck_rejected": True,
+                "fast_precheck_role": "auto_multi_no_vehicle_or_anchor",
+                "v2_features": {**flags, "use_v2_flow": use_v2_flow, "op_scope": op_scope, "llm_calls": 0},
+            },
+        }, "fast_precheck")
+
+    if op_scope == "add_vehicle":
+        role_anchor_hit = False
+        if has_anchors_key and anchors:
+            if not expected_role or expected_role == "stationary":
+                role_anchor_hit = True
+            else:
+                role_anchor_hit = any(a.get("role") == expected_role for a in anchors)
+        if not role_anchor_hit:
+            pre_ok, pre_reasons = _fast_topology_precheck(
+                planning_frames_path, rendered, expected_role, scene_dir=sample_root,
+            )
+            if not pre_ok or (has_anchors_key and not anchors):
+                if not pre_reasons:
+                    pre_reasons = ["快速锚点预检：未在3DGS高程有效且无物理隔离的车道上采样到可放置锚点。"]
+                role_hint_map = {
+                    "oncoming": "无物理隔离的双向对向来车道路",
+                    "crossing": "带交叉支路的路口道路",
+                    "adjacent_cut_in": "同向多车道道路",
+                    "lead_vehicle": "同向清晰前方车道",
+                    "stationary": "前方可停靠道路",
+                }
+                suggestion = f"白天{role_hint_map.get(expected_role or '', '城市道路')}，前方视野清晰"
+                decision = {
+                    "suitability": "unsuitable",
+                    "checks": {"road": "pass", "lanes": "fail", "space": "unknown"},
+                    "reasons": pre_reasons,
+                    "target_window_s": None,
+                    "target_vehicle_id": None,
+                    "adapted_plan": None,
+                    "retrieval_suggestion": suggestion,
+                }
+                _record_unsuitable_if_real(data, decision, fast_precheck=True)
+                return ({
+                    "mode": data.mode,
+                    "suitability": "unsuitable",
+                    "reasons": pre_reasons,
+                    "checks": decision["checks"],
+                    "target_window_s": None,
+                    "adapted_plan": None,
+                    "scene_understanding": None,
+                    "branches": None,
+                    "retrieval_suggestion": suggestion,
+                    "retrieved_bev_image": rendered["bev_image"],
+                    "cam_f0_strip_image": cam_strip_path,
+                    "attack_input": None,
+                    "evidence": {
+                        "source_bev_image": str(source_bev) if source_bev else None,
+                        "retrieved_bev_image": rendered["bev_image"],
+                        "cam_f0_strip_image": cam_strip_path,
+                        "ego_trajectory_source": ego_traj_source,
+                        "baseline_frames_path": str(baseline_sim_frames) if baseline_sim_frames else None,
+                        "retrieved_trajectories": rendered["trajectories_path"],
+                        "eval_frames": rendered["eval_frames"],
+                        "ahead_or_side_vehicle_count": len(all_nearby),
+                        "anchor_count": len(anchors),
+                        "behind_only_vehicle_count": int(rendered.get("behind_only_count") or 0),
+                        "ego_speed_alignment": _compute_ego_speed_alignment(data, rendered, planning_frames_path, single_vehicle),
+                        "fast_precheck_rejected": True,
+                        "fast_precheck_role": expected_role or "add_vehicle_no_anchors",
+                        "v2_features": {**flags, "use_v2_flow": use_v2_flow, "op_scope": op_scope, "llm_calls": 0},
+                    },
+                }, "fast_precheck")
+
     from agent.llm_client import LLMClient
-    client = llm_client or LLMClient(component="edit_planner")
-    prompt = _build_dual_bev_prompt(data, rendered, ego_traj_source=ego_traj_source)
+    client = llm_client or LLMClient(component="edit_planner", key_slot=key_slot)
+
+    # ------------------------------------------------------------------ Tool 04 v2 Multi-Branch Multimodal Flow
+    if use_v2_flow:
+        vlm_t0 = perf_counter()
+        prompt = build_v2_prompt(
+            data=data,
+            rendered=rendered,
+            op_scope=op_scope,
+            ego_traj_source=ego_traj_source,
+            editable_nearby=editable_nearby,
+            anchors=anchors,
+            expected_role=expected_role,
+            cam_meta=cam_meta,
+            ego_up=flags["ego_up"],
+        )
+        user_content: list[dict] = [{"type": "text", "text": prompt}]
+        if not is_corner_case and source_bev is not None and source_bev.is_file():
+            user_content.append({"type": "image_url", "image_url": {"url": _data_url(source_bev)}})
+        user_content.append({"type": "image_url", "image_url": {"url": _data_url(Path(rendered["bev_image"]))}})
+        if cam_strip_path and Path(cam_strip_path).is_file():
+            user_content.append({"type": "image_url", "image_url": {"url": _data_url(Path(cam_strip_path))}})
+
+        raw = client.chat([
+            {
+                "role": "system",
+                "content": (
+                    "你是高层对抗场景规划与路由员，只输出单个合法 JSON 对象（不要 Markdown 代码块）。"
+                    "只需结合 BEV 与 CAM_F0 定性挑选目标车 V / 锚点 A 与高层交互意图；"
+                    "严禁在思考或输出中精算分段速度、加速度、逐帧位移或精确航向角，具体轨迹数值由下游工具⑤自动求解。"
+                ),
+            },
+            {"role": "user", "content": user_content},
+        ])
+        vlm_elapsed_s = round(perf_counter() - vlm_t0, 2)
+        (run_dir / "vlm_response.txt").write_text(raw if isinstance(raw, str) else "")
+        decision = parse_v2_decision(raw, max_branches=data.max_branches)
+
+        resolved_branches: list[dict] = []
+        dropped_branches: list[dict] = []
+        if decision["suitability"] == "ready":
+            resolved_branches, dropped_branches = resolve_and_build_branches(
+                data=data,
+                rendered=rendered,
+                raw_branches=decision.get("branches") or [],
+                op_scope=op_scope,
+                editable_nearby=editable_nearby,
+                anchors=anchors,
+                planning_frames_path=planning_frames_path,
+                scene_dir=sample_root,
+                map_xy_to_local_fn=_map_xy_to_local,
+                load_rhm_fn=_load_road_height_checker,
+            )
+            if not resolved_branches:
+                drop_summary = "; ".join(d["reason"] for d in dropped_branches[:3]) or "无有效分支通过物理与白名单校验"
+                decision.update(
+                    suitability="unsuitable",
+                    checks={"road": "pass", "lanes": "pass", "space": "fail"},
+                    reasons=[f"Tool 04 v2 所有候选分支均未通过校验：{drop_summary}"],
+                    branches=None,
+                    retrieval_suggestion="白天城市道路，存在方向吻合的可编辑车或合法空旷交互车道",
+                )
+
+        if decision["suitability"] == "unsuitable":
+            _record_unsuitable_if_real(data, decision, fast_precheck=False)
+
+        top_adapted_plan = None
+        top_window = None
+        top_attack_input = None
+        public_branches = None
+        if decision["suitability"] == "ready" and resolved_branches:
+            primary = resolved_branches[0]
+            top_window = primary["target_window_s"]
+            top_attack_input = primary["attack_input"]
+            top_adapted_plan = {
+                "conflict_role": primary["conflict_role"],
+                "attack_edit_strategy": primary["attack_edit_strategy"],
+                "attack_plans": primary.get("_attack_plans_e0"),
+                "ego_input_edit_strategy": primary["ego_input_edit_strategy"],
+            }
+            public_branches = [
+                EditBranch.model_validate({k: v for k, v in br.items() if not k.startswith("_")}).model_dump(mode="json")
+                for br in resolved_branches
+            ]
+
+        su_obj = (
+            SceneUnderstanding.model_validate(decision["scene_understanding"]).model_dump(mode="json")
+            if decision.get("scene_understanding") else None
+        )
+        usage = getattr(client, "last_usage", None)
+        payload = {
+            "mode": data.mode,
+            "suitability": decision["suitability"],
+            "reasons": decision["reasons"],
+            "checks": decision["checks"],
+            "target_window_s": top_window,
+            "adapted_plan": top_adapted_plan,
+            "scene_understanding": su_obj,
+            "branches": public_branches,
+            "retrieval_suggestion": decision["retrieval_suggestion"],
+            "retrieved_bev_image": rendered["bev_image"],
+            "cam_f0_strip_image": cam_strip_path,
+            "attack_input": top_attack_input,
+            "evidence": {
+                "source_bev_image": str(source_bev) if source_bev else None,
+                "retrieved_bev_image": rendered["bev_image"],
+                "cam_f0_strip_image": cam_strip_path,
+                "cam_f0_meta": cam_meta,
+                "ego_trajectory_source": ego_traj_source,
+                "baseline_frames_path": str(baseline_sim_frames) if baseline_sim_frames else None,
+                "retrieved_trajectories": rendered["trajectories_path"],
+                "eval_frames": rendered["eval_frames"],
+                "ahead_or_side_vehicle_count": len(all_nearby),
+                "editable_3dgs_vehicle_count": len(editable_nearby),
+                "anchor_count": len(anchors),
+                "anchors_summary": [{"id": a["id"], "role": a["role"], "local_xy_m": a["local_xy_m"]} for a in anchors],
+                "behind_only_vehicle_count": int(rendered.get("behind_only_count") or 0),
+                "ego_speed_alignment": _compute_ego_speed_alignment(data, rendered, planning_frames_path, single_vehicle),
+                **({"dropped_branches": dropped_branches} if dropped_branches else {}),
+                "v2_features": {
+                    **flags,
+                    "use_v2_flow": True,
+                    "mode": data.mode,
+                    "op_scope": op_scope,
+                    "bev_frame": rendered.get("bev_frame", "north_up"),
+                    "cam_f0_rendered": bool(cam_strip_path),
+                    "branch_count": len(public_branches or []),
+                    "branch_ops": [b["operation"] for b in (public_branches or [])],
+                    "llm_calls": 1,
+                    "vlm_elapsed_s": vlm_elapsed_s,
+                    "usage": usage,
+                },
+            },
+        }
+        return payload, getattr(client, "model", "unknown")
+
+    # ------------------------------------------------------------------ Legacy / Single-Vehicle Flow
+    prompt = _build_dual_bev_prompt(
+        data, rendered, ego_traj_source=ego_traj_source, editable_nearby=editable_nearby if is_edit_existing else None,
+    )
     raw = client.chat([
         {"role": "system", "content": "只输出一个合法 JSON 对象，不要 Markdown 代码块，不要任何多余解释。"},
         {"role": "user", "content": [
@@ -705,11 +1398,28 @@ def _evaluate_one(data: Input, run_dir: Path, llm_client=None) -> tuple[dict, st
         ]},
     ])
     (run_dir / "vlm_response.txt").write_text(raw if isinstance(raw, str) else "")
-    single_vehicle = data.scenario_result.failure_context.failure_driver in ("departure_ego_only", "collision_non_vehicle")
     decision = _parse_vlm_decision(raw, single_vehicle)
 
     self_check_issues = []
-    if decision["suitability"] == "ready" and not single_vehicle and decision.get("adapted_plan"):
+    auto_snapped_anchor_count = 0
+    auto_snap_enabled = os.getenv("ADAGENT_TOOL04_AUTO_SNAP", "true").strip().lower() not in ("0", "false", "off", "no")
+    if is_edit_existing and decision["suitability"] == "ready":
+        if isinstance(decision.get("adapted_plan"), dict):
+            decision["adapted_plan"]["attack_plans"] = None
+        vid = decision.get("target_vehicle_id")
+        valid_pool = editable_nearby if editable_nearby is not None else (rendered.get("nearby_vehicles") or [])
+        match = next((v for v in valid_pool if v.get("vehicle") == vid), None)
+        if match is None:
+            decision.update(
+                suitability="unsuitable",
+                checks={**decision["checks"], "space": "fail"},
+                reasons=[f"edit_existing 选中的目标车 {vid!r} 不在可编辑3DGS既有车白名单内（可选: {[v.get('vehicle') for v in valid_pool]}）。"],
+                adapted_plan=None,
+                target_window_s=None,
+                target_vehicle_id=None,
+                retrieval_suggestion=decision.get("retrieval_suggestion") or "白天城市道路，前方或相邻车道有真实行驶车辆",
+            )
+    elif decision["suitability"] == "ready" and not single_vehicle and decision.get("adapted_plan"):
         plan = decision["adapted_plan"]
         role = plan.get("conflict_role")
         for sc_round in range(3):
@@ -722,6 +1432,17 @@ def _evaluate_one(data: Input, run_dir: Path, llm_client=None) -> tuple[dict, st
                 self_check_issues = ["缺少有效的冲突角色，无法核验候选起点。"]
                 break
             self_check_issues, ok_points = _check_attack_plans_geometry(planning_frames_path, plans, rendered, role, scene_dir=frames_path.parent.parent)
+            if self_check_issues and auto_snap_enabled:
+                snapped_plans, snapped_n = _snap_geometric_anchors_locally(
+                    planning_frames_path, plans, rendered, role, scene_dir=frames_path.parent.parent
+                )
+                if snapped_n > 0:
+                    plan["attack_plans"] = snapped_plans
+                    plans = snapped_plans
+                    auto_snapped_anchor_count += snapped_n
+                    self_check_issues, ok_points = _check_attack_plans_geometry(
+                        planning_frames_path, plans, rendered, role, scene_dir=frames_path.parent.parent
+                    )
             if not self_check_issues or sc_round == 2:
                 break
             overlay_name = "self_check_overlay.png" if sc_round == 0 else f"self_check_overlay_r{sc_round + 1}.png"
@@ -741,14 +1462,18 @@ def _evaluate_one(data: Input, run_dir: Path, llm_client=None) -> tuple[dict, st
                 "2. 每个点独立看图2的 5m/10m 网格读取，严禁等差数列外推，已合格的 S 点请保持原坐标。\n"
                 "只输出一个合法 JSON 对象：{\"attack_plans\": [{\"start_xy\": [x, y], \"rationale\": \"...\"}]}"
             )
-            raw_fix = client.chat([
-                {"role": "system", "content": "只输出一个合法 JSON 对象，不要 Markdown 代码块。"},
-                {"role": "user", "content": [
-                    {"type": "text", "text": fix_prompt},
-                    {"type": "image_url", "image_url": {"url": _data_url(source_bev)}},
-                    {"type": "image_url", "image_url": {"url": _data_url(overlay_p)}},
-                ]},
-            ])
+            chat_fn = client._chat_once if hasattr(client, "_chat_once") else client.chat
+            try:
+                raw_fix = chat_fn([
+                    {"role": "system", "content": "只输出一个合法 JSON 对象，不要 Markdown 代码块。"},
+                    {"role": "user", "content": [
+                        {"type": "text", "text": fix_prompt},
+                        {"type": "image_url", "image_url": {"url": _data_url(source_bev)}},
+                        {"type": "image_url", "image_url": {"url": _data_url(overlay_p)}},
+                    ]},
+                ])
+            except Exception:
+                break
             resp_name = "vlm_self_check_response.txt" if sc_round == 0 else f"vlm_self_check_response_r{sc_round + 1}.txt"
             (run_dir / resp_name).write_text(raw_fix if isinstance(raw_fix, str) else "")
             fixed = parse_json_object(raw_fix)
@@ -756,6 +1481,39 @@ def _evaluate_one(data: Input, run_dir: Path, llm_client=None) -> tuple[dict, st
                 plan["attack_plans"] = fixed["attack_plans"]
             else:
                 break
+
+    pruned_anchor_count = 0
+    pruned_anchor_issues: list[str] = []
+    if (
+        self_check_issues
+        and decision["suitability"] == "ready"
+        and not single_vehicle
+        and isinstance(decision.get("adapted_plan"), dict)
+    ):
+        plan = decision["adapted_plan"]
+        plans = plan.get("attack_plans")
+        role = plan.get("conflict_role")
+        if (
+            isinstance(plans, list)
+            and plans
+            and role in ("oncoming", "crossing", "adjacent_cut_in", "lead_vehicle", "stationary")
+        ):
+            kept_plans = []
+            for item in plans:
+                item_issues, item_ok = _check_attack_plans_geometry(
+                    planning_frames_path,
+                    [item],
+                    rendered,
+                    role,
+                    scene_dir=frames_path.parent.parent,
+                )
+                if not item_issues and item_ok:
+                    kept_plans.append(item)
+            if kept_plans:
+                pruned_anchor_count = len(plans) - len(kept_plans)
+                pruned_anchor_issues = list(self_check_issues)
+                plan["attack_plans"] = kept_plans
+                self_check_issues = []
 
     if self_check_issues:
         decision.update(
@@ -766,6 +1524,9 @@ def _evaluate_one(data: Input, run_dir: Path, llm_client=None) -> tuple[dict, st
             target_window_s=None,
             retrieval_suggestion=None,
         )
+
+    if decision["suitability"] == "unsuitable":
+        _record_unsuitable_if_real(data, decision, fast_precheck=False)
 
     attack_input = None
     if decision["suitability"] == "ready":
@@ -790,6 +1551,9 @@ def _evaluate_one(data: Input, run_dir: Path, llm_client=None) -> tuple[dict, st
             "ahead_or_side_vehicle_count": len(rendered.get("nearby_vehicles") or []),
             "behind_only_vehicle_count": int(rendered.get("behind_only_count") or 0),
             "ego_speed_alignment": _compute_ego_speed_alignment(data, rendered, planning_frames_path, single_vehicle),
+            **({"auto_snapped_anchor_count": auto_snapped_anchor_count} if auto_snapped_anchor_count > 0 else {}),
+            **({"pruned_invalid_anchor_count": pruned_anchor_count} if pruned_anchor_count > 0 else {}),
+            **({"pruned_anchor_issues": pruned_anchor_issues} if pruned_anchor_issues else {}),
         },
     }
     return payload, getattr(client, "model", "unknown")
@@ -798,7 +1562,8 @@ def _evaluate_one(data: Input, run_dir: Path, llm_client=None) -> tuple[dict, st
 def run(input_data: dict) -> dict:
     started = perf_counter()
     llm_client = input_data.get("_llm_client")
-    clean = {k: v for k, v in input_data.items() if k != "_llm_client"}
+    key_slot = input_data.get("_key_slot")
+    clean = {k: v for k, v in input_data.items() if k not in ("_llm_client", "_key_slot")}
     try:
         data = Input.model_validate(clean)
     except Exception as error:
@@ -812,11 +1577,142 @@ def run(input_data: dict) -> dict:
     run_dir = RECORDS_ROOT / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ") + "_" + uuid4().hex[:8])
     run_dir.mkdir(parents=True, exist_ok=True)
     try:
-        evaluated, model_name = _evaluate_one(data, run_dir, llm_client=llm_client)
+        targets = [(1, data.scene_ref)]
+        if data.evaluate_all_candidates and data.retrieval_result.alternatives:
+            for alt in data.retrieval_result.alternatives:
+                targets.append((alt.rank, alt.scene_ref))
+
+        if len(targets) == 1:
+            evaluated, model_name = _evaluate_one(data, run_dir, llm_client=llm_client, key_slot=key_slot)
+            chosen_ref = data.scene_ref
+        else:
+            def _eval_rank(item):
+                rk, ref_item = item
+                sub_data = data.model_copy(
+                    update={"retrieval_result": data.retrieval_result.model_copy(update={"scene_ref": ref_item})}
+                )
+                try:
+                    ev, m_name = _evaluate_one(sub_data, run_dir / f"rank_{rk:02d}", llm_client=llm_client, key_slot=rk - 1)
+                    return rk, ref_item, ev, m_name
+                except Exception as exc:
+                    err_msg = f"候选评审异常（{type(exc).__name__}）: {str(exc)[:200]}"
+                    return rk, ref_item, {
+                        "suitability": "needs_information",
+                        "reasons": [err_msg],
+                        "checks": {"road": "unknown", "lanes": "unknown", "space": "unknown"},
+                        "target_window_s": None,
+                        "adapted_plan": None,
+                        "retrieval_suggestion": None,
+                        "retrieved_bev_image": None,
+                        "attack_input": None,
+                        "evidence": {"eval_error": err_msg},
+                    }, None
+
+            min_ready = max(1, int(os.getenv("ADAGENT_TOOL04_EARLY_HARVEST_READY", "2")))
+            grace_s = float(os.getenv("ADAGENT_TOOL04_GRACE_SECONDS", "90"))
+            fast_grace_s = float(os.getenv("ADAGENT_TOOL04_FAST_GRACE_SECONDS", "30"))
+            single_ready_grace_s = float(os.getenv("ADAGENT_TOOL04_SINGLE_READY_GRACE_SECONDS", "180"))
+
+            results_by_rank: dict[int, tuple] = {}
+            pool = ThreadPoolExecutor(max_workers=min(5, len(targets)))
+            try:
+                future_to_item = {pool.submit(_eval_rank, item): item for item in targets}
+                pending = set(future_to_item.keys())
+                ready_count = 0
+                first_ready_at: float | None = None
+                threshold_ready_at: float | None = None
+                three_ready_at: float | None = None
+
+                while pending:
+                    done, pending = futures_wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)
+                    for fut in done:
+                        rk, ref_item, ev, m_name = fut.result()
+                        results_by_rank[rk] = (rk, ref_item, ev, m_name)
+                        if ev.get("suitability") == "ready":
+                            ready_count += 1
+                            now = monotonic()
+                            if first_ready_at is None:
+                                first_ready_at = now
+                            if ready_count >= min_ready and threshold_ready_at is None:
+                                threshold_ready_at = now
+                            if ready_count >= 3 and three_ready_at is None:
+                                three_ready_at = now
+
+                    if pending and grace_s > 0:
+                        now = monotonic()
+                        should_harvest = (
+                            (three_ready_at is not None and (now - three_ready_at) >= fast_grace_s)
+                            or (threshold_ready_at is not None and (now - threshold_ready_at) >= grace_s)
+                            or (first_ready_at is not None and len(pending) == 1 and (now - first_ready_at) >= single_ready_grace_s)
+                        )
+                        if should_harvest:
+                            for fut in pending:
+                                rk, ref_item = future_to_item[fut]
+                                fut.cancel()
+                                results_by_rank[rk] = (
+                                    rk,
+                                    ref_item,
+                                    {
+                                        "suitability": "needs_information",
+                                        "reasons": ["Early-harvested: sufficient ready candidates already completed; skipped waiting for slow straggler."],
+                                        "checks": {"road": "unknown", "lanes": "unknown", "space": "unknown"},
+                                        "target_window_s": None,
+                                        "adapted_plan": None,
+                                        "retrieval_suggestion": None,
+                                        "retrieved_bev_image": None,
+                                        "attack_input": None,
+                                        "evidence": {"early_harvested": True},
+                                    },
+                                    None,
+                                )
+                            break
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
+
+            rank_results = [results_by_rank[rk] for rk, _ in targets]
+
+            candidate_evaluations = []
+            ready_plans = []
+            winner = None
+            for rk, ref_item, ev, m_name in rank_results:
+                ev_evidence = ev.get("evidence") or {}
+                candidate_evaluations.append({
+                    "rank": rk,
+                    "scene_id": ref_item.scene_id,
+                    "scene_token": ref_item.scene_token,
+                    "suitability": ev.get("suitability"),
+                    "fast_rejected": bool(ev_evidence.get("fast_precheck_rejected")),
+                    "early_harvested": bool(ev_evidence.get("early_harvested")),
+                    "reasons": list(ev.get("reasons") or [])[:2],
+                })
+                if ev.get("suitability") == "ready":
+                    ready_plans.append({
+                        "rank": rk,
+                        "scene_id": ref_item.scene_id,
+                        "scene_token": ref_item.scene_token,
+                        "retrieved_bev_image": ev.get("retrieved_bev_image"),
+                        "cam_f0_strip_image": ev.get("cam_f0_strip_image"),
+                        "ego_speed_alignment": (ev.get("evidence") or {}).get("ego_speed_alignment"),
+                        "attack_input": ev.get("attack_input"),
+                        "branches": ev.get("branches"),
+                    })
+                    if winner is None:
+                        winner = (rk, ref_item, ev, m_name)
+            if winner is None:
+                winner = rank_results[0]
+            _, chosen_ref, evaluated, model_name = winner
+            if model_name is None:
+                model_name = next((m for _, _, _, m in rank_results if m), None)
+            evaluated = {
+                **evaluated,
+                "ready_plans": ready_plans,
+                "candidate_evaluations": candidate_evaluations,
+            }
+
         result = Output.model_validate({
             **evaluated,
-            "scene_id": data.scene_ref.scene_id,
-            "scene_token": data.scene_ref.scene_token,
+            "scene_id": chosen_ref.scene_id,
+            "scene_token": chosen_ref.scene_token,
             "candidate_id": data.candidate_id,
             "target_scene": data.scenario_result.target_scene,
             "failure_context": data.scenario_result.failure_context.model_dump(mode="json"),

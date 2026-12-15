@@ -101,3 +101,40 @@ def test_edit_boundary_jump_is_not_hidden_by_derivative_grid(runtime):
     velocity=np.diff(values[:,1:],axis=0)/np.diff(values[:,0])[:,None]
     acc=np.diff(velocity,axis=0)/((np.diff(values[:,0])[:-1]+np.diff(values[:,0])[1:])/2)[:,None]
     assert np.linalg.norm(acc,axis=1).max()>1000.
+
+
+def test_curved_launch_at_scene_start_has_zero_spurious_slip(runtime):
+    ns, policy = runtime
+    L = 4.817
+    wb = 0.6 * L
+    half_wb = 0.5 * wb
+    speed = 10.4
+    delta = 0.15
+    yaw = 1.75
+    rx, ry = 0.0, 0.0
+    times = np.arange(0.0, 4.5, 0.5)
+    xy = []
+    yaws = []
+    for idx, t in enumerate(times):
+        xy.append([rx + half_wb * math.cos(yaw), ry + half_wb * math.sin(yaw)])
+        yaws.append(yaw)
+        if idx + 1 < len(times):
+            dt = 0.01
+            d_yaw = (speed / wb) * math.tan(delta) * dt
+            for _ in range(int(round(0.5 / dt))):
+                yaw_mid = yaw + 0.5 * d_yaw
+                rx += speed * math.cos(yaw_mid) * dt
+                ry += speed * math.sin(yaw_mid) * dt
+                yaw += d_yaw
+    state = ns['initial_state'](times, np.asarray(xy), np.asarray(yaws), [L, 2.0, 1.6], 0.0, policy)
+    assert abs(state['lateral_speed_mps']) < 1e-3
+    assert state['speed'] == pytest.approx(speed, abs=0.05)
+
+
+def test_real_lateral_slide_at_scene_start_still_rejected(runtime):
+    ns, policy = runtime
+    times = np.arange(0.0, 2.5, 0.5)
+    xy = np.column_stack([8.0 * times, 1.0 * times])
+    yaw = np.zeros(len(times))
+    with pytest.raises(ValueError, match='lateral slip exceeds policy'):
+        ns['initial_state'](times, xy, yaw, [4.8, 2.0, 1.6], 0.0, policy)

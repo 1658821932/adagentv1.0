@@ -8,8 +8,8 @@ DESCRIPTION = make_description(
     when_to_use='Find a source scene for the selected tool02 candidate.',
     input_model=Input,
     output_model=Output,
-    handoff={'input': 'Pass the selected candidate.retrieval_query verbatim as requirement, with the same candidate_id. Never pass base_video_requirement or add conditions assigned to later editing.',
-             'output': 'Pass the successful result_ref (preferred), envelope or complete result to edit_planner.retrieval_result. Tool04 automatically tries alternatives ranks 2 and 3 when the winner is unsuitable.'},
+    handoff={'input': 'Pass requirement (6-48 chars visible road/weather/direction/clear-space query) and failure_analysis=<tool01 result_ref> for hybrid static-catalog + experience filtering. Optionally set top_k (default 3) or exclude_scene_tokens.',
+             'output': 'Pass the successful result_ref verbatim to edit_planner.retrieval_result. Returns rank 1 plus distinct alternatives (ranks 2..top_k) with catalog_summary.'},
     rules=[
         'The query is compact: match environment, road form, ego direction and required clear space; do not require planned edits, other-vehicle motion, conflict or policy failure.',
         'Local index only. match_score measures relevance; tool04 checks structural suitability.',

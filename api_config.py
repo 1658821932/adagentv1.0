@@ -42,6 +42,13 @@ def validate_llm_profile(profile):
             raise ValueError("LLM profile requires " + field)
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", profile["api_key_env"]):
         raise ValueError("api_key_env must be an environment variable name, not a key value")
+    if "api_key_envs" in profile:
+        envs = profile["api_key_envs"]
+        if not isinstance(envs, list) or not envs or any(
+            not isinstance(item, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", item)
+            for item in envs
+        ):
+            raise ValueError("api_key_envs must be a non-empty list of environment variable names")
     url = urlsplit(profile["base_url"])
     if url.scheme != "https" or not url.hostname or url.username or url.password or url.query or url.fragment:
         raise ValueError("base_url must use HTTPS without embedded credentials or query parameters")
@@ -56,7 +63,26 @@ def validate_llm_profile(profile):
     validate_request_policy(profile)
 
 
-def get_profile(name="kimi", *, require_key=False, environ=None):
+def resolve_profile_api_keys(profile, *, environ=None):
+    """Collect unique API keys from api_key_envs + api_key_env (comma-separated values supported)."""
+    if environ is None:
+        load_credentials()
+        environ = os.environ
+    env_names = []
+    for item in (*(profile.get("api_key_envs") or ()), profile.get("api_key_env")):
+        if isinstance(item, str) and item.strip() and item.strip() not in env_names:
+            env_names.append(item.strip())
+    keys = []
+    for name in env_names:
+        raw = environ.get(name) or ""
+        for part in str(raw).split(","):
+            tok = part.strip()
+            if tok and tok not in keys:
+                keys.append(tok)
+    return keys
+
+
+def get_profile(name="kimi", *, require_key=False, environ=None, key_slot=None):
     # "kimi" remains the common reasoning alias for existing clients. The
     # retrieval profile is independent and never participates in this switch.
     profiles = json.loads(API_CONFIG_PATH.read_text())
@@ -74,10 +100,11 @@ def get_profile(name="kimi", *, require_key=False, environ=None):
         load_credentials()
         environ = os.environ
     if require_key:
-        key = environ.get(result["api_key_env"])
-        if not key:
+        keys = resolve_profile_api_keys(result, environ=environ)
+        if not keys:
             raise RuntimeError(result["api_key_env"] + " is required for API profile " + name)
-        result["api_key"] = key
+        result["api_keys"] = keys
+        result["api_key"] = keys[int(key_slot) % len(keys)] if key_slot is not None else keys[0]
     return result
 
 

@@ -161,6 +161,13 @@ class Agent:
                             print(f"Recorded used base scene token to exclusion pool: {recorded}")
                     except Exception as exc:
                         print(f"Warning: failed to record used base scene token: {exc}")
+                    try:
+                        from common.scene_experience import record_run_experience_if_configured
+                        exp_tok = record_run_experience_if_configured(self.logger.run_dir)
+                        if exp_tok:
+                            print(f"Recorded verified scene experience tag: {exp_tok}")
+                    except Exception as exc:
+                        print(f"Warning: failed to record scene experience tag: {exc}")
                     print("Agent finished.")
                     return final_state
 
@@ -168,6 +175,11 @@ class Agent:
                     self.state.mark_error(decision["reason"])
                     final_state = self.state.to_dict()
                     self.logger.finalize(final_state)
+                    try:
+                        from common.scene_experience import record_run_experience_if_configured
+                        record_run_experience_if_configured(self.logger.run_dir)
+                    except Exception as exc:
+                        print(f"Warning: failed to record scene experience tag: {exc}")
                     print("Agent stopped without completing the task.")
                     return final_state
 

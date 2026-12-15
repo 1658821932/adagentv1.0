@@ -5,15 +5,28 @@ import json
 import math
 import os
 import re
+import threading
+import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as futures_wait
 from pathlib import Path
 
 from pydantic import ValidationError
 from api_config import get_profile
-from mcp_servers.process import run_logged
-from mcp_servers.runtime import current_run, runtime_task, write_json
+from common.artifacts import load_tool_result
+from common.llm_audit import trace
+from mcp_servers.process import ProcessCancelled, run_logged
+from mcp_servers.runtime import current_run, runtime_task, trace_context, write_json
 from mcp_servers.scene_editing.shared_history import shared_history_end_index
 from .config import PROJECT_ROOT, llm_profile_name, stage_command, public_pipeline_root
-from .schemas import AttackInput, AttackOutput, EgoInput, EgoOutput, AttackRefusal, DefenseNotFound
+from .schemas import (
+    AttackInput,
+    AttackOutput,
+    EgoInput,
+    EgoOutput,
+    AttackRefusal,
+    DefenseNotFound,
+    resolve_edit_plan_attack_input,
+)
 
 class EditingError(RuntimeError):
     def __init__(self, code, message, **details):
@@ -171,12 +184,16 @@ def _validate_ego(data, result, task):
     return result.model_dump()
 
 
-def backend_api_env(command, environment, component="attack_editor"):
+def backend_api_env(command, environment, component="attack_editor", session_suffix="", key_slot=None, mcts_state_path=None):
     """Inject project credentials only into the bundled backend, never persist them."""
     result = dict(environment)
     backend = Path(__file__).resolve().parents[1] / 'core/adversarial/editing_backend.py'
     if any(Path(part).resolve() == backend for part in command):
         result['ADVERSARIAL_HOST_HOOKS'] = 'mcp_servers.scene_editing.adapter.core_hooks'
+        if mcts_state_path:
+            result['ADAGENT_MCTS_SHARED_STATE_PATH'] = str(mcts_state_path)
+        else:
+            result.pop('ADAGENT_MCTS_SHARED_STATE_PATH', None)
         result.pop('ADVERSARIAL_ATTACK_SESSION', None)
         job_dir = os.getenv('ADAGENT_JOB_DIR')
         if component == 'attack_editor' and job_dir:
@@ -184,7 +201,7 @@ def backend_api_env(command, environment, component="attack_editor"):
             scope = manifest.get('scope')
             if not isinstance(scope,str) or not re.fullmatch(r'[A-Za-z0-9_-]+',scope):
                 raise ValueError('Attack budget requires a valid execution scope')
-            result['ADVERSARIAL_ATTACK_SESSION'] = str(Path(job_dir).parent/'attack-budgets'/scope)
+            result['ADVERSARIAL_ATTACK_SESSION'] = str(Path(job_dir).parent/'attack-budgets'/f"{scope}{session_suffix}")
         public_root = public_pipeline_root()
         # Clear inherited values: this path is owned exclusively by the adapter.
         result.pop('ADVERSARIAL_FULL_PIPELINE_ROOT', None)
@@ -197,10 +214,8 @@ def backend_api_env(command, environment, component="attack_editor"):
         if tool_effort:
             result['LLM_REASONING_EFFORT'] = tool_effort
         if tool_effort and profile.get('request_dialect'):
-            level_to_effort = {'thinking': {'low': 'low', 'medium': 'high', 'high': 'max'},
-                               'qwen': {'low': 'low', 'medium': 'medium', 'high': 'xhigh'},
-                               'kimi': {'low': 'low', 'medium': 'high', 'high': 'max'}}
-            mapped = level_to_effort.get(profile['request_dialect'], {}).get(tool_effort)
+            from mcp_servers.scene_editing.core.adversarial.llm_request_policy import LEVEL_TO_EFFORT
+            mapped = LEVEL_TO_EFFORT.get(profile['request_dialect'], {}).get(tool_effort)
             if mapped:
                 profile = dict(profile, reasoning_effort=mapped)
         result.pop('ADVERSARIAL_REQUIRED_TOOL_THINKING', None)
@@ -209,7 +224,10 @@ def backend_api_env(command, environment, component="attack_editor"):
         result.pop('ADVERSARIAL_IMAGE_TOOL_CHOICE', None)
         if profile.get('image_tool_choice'):
             result['ADVERSARIAL_IMAGE_TOOL_CHOICE'] = profile['image_tool_choice']
-        result.update(ADVERSARIAL_API_KEY=profile['api_key'],
+        api_key = profile['api_key']
+        if key_slot is not None and isinstance(profile.get('api_keys'), list) and profile['api_keys']:
+            api_key = profile['api_keys'][int(key_slot) % len(profile['api_keys'])]
+        result.update(ADVERSARIAL_API_KEY=api_key,
                       ADVERSARIAL_API_BASE_URL=profile['base_url'], ADVERSARIAL_API_MODEL=profile['model'],
                       ADVERSARIAL_API_TIMEOUT=str(profile['timeout']),
                       ADVERSARIAL_API_MAX_TOKENS=str(profile['max_tokens']))
@@ -217,10 +235,23 @@ def backend_api_env(command, environment, component="attack_editor"):
             result.pop(name, None)
             if profile.get(field):
                 result[name] = str(profile[field])
+        lease_dir = (os.getenv('ADAGENT_API_KEY_LEASE_DIR') or '').strip()
+        if lease_dir:
+            result['ADAGENT_API_KEY_LEASE_DIR'] = lease_dir
+            for env_name in ('ADAGENT_API_KEY_LEASE_SLOTS', 'ADAGENT_API_KEY_LEASE_PER_KEY'):
+                env_val = (os.getenv(env_name) or '').strip()
+                if env_val:
+                    result[env_name] = env_val
+            if key_slot is not None:
+                result['ADVERSARIAL_API_KEY_SLOT_PREFERRED'] = str(int(key_slot))
+            slot_keys = profile.get('api_keys') if isinstance(profile.get('api_keys'), list) else []
+            for idx, skey in enumerate(slot_keys):
+                if skey:
+                    result[f'ADVERSARIAL_API_KEY_SLOT_{idx}'] = str(skey)
     return result
 
 
-def _execute(stage, arguments):
+def _execute(stage, arguments, *, session_suffix="", key_slot=None, cancel_event=None, mcts_state_path=None):
     task = current_run("scene_editing")
     command = stage_command(stage)
     if command is None:
@@ -246,7 +277,7 @@ def _execute(stage, arguments):
                 effective_timeout = min(effective_timeout, cap_val)
         except ValueError:
             pass
-    dumped_args = data.model_dump()
+    dumped_args = data.model_dump(exclude={"edit_plan_ref", "plan_rank", "plan_ranks"})
     if effective_timeout < data.timeout:
         dumped_args["timeout"] = effective_timeout
         if "stage_timeout_s" in dumped_args and isinstance(dumped_args["stage_timeout_s"], int):
@@ -254,7 +285,7 @@ def _execute(stage, arguments):
     payload = {"schema_version":"editing_stage.v1", "stage":stage,
                "arguments":dumped_args, "output_dir":str(task.output)}
     write_json(task.input / "stage_request.json",payload)
-    completed = run_logged(command,cwd=PROJECT_ROOT,env=backend_api_env(command, task.child_env(), "attack_editor" if stage=="attack_editing" else "ego_editor"),input=json.dumps(payload,ensure_ascii=False),json_stdout=True,log_path=task.logs/"backend.log",timeout=effective_timeout)
+    completed = run_logged(command,cwd=PROJECT_ROOT,env=backend_api_env(command, task.child_env(), "attack_editor" if stage=="attack_editing" else "ego_editor", session_suffix=session_suffix, key_slot=key_slot, mcts_state_path=mcts_state_path),input=json.dumps(payload,ensure_ascii=False),json_stdout=True,log_path=task.logs/"backend.log",timeout=effective_timeout,cancel_event=cancel_event)
     try:
         current_frames = _timeline(input_frames)
     except EditingError as error:
@@ -302,9 +333,429 @@ def _execute(stage, arguments):
         raise EditingError("editing_output_invalid", str(e)) from e
 
 @runtime_task("scene_editing","attack_editing")
+def _run_single_attack_rank(arguments, *, session_suffix="", key_slot=None, cancel_event=None, mcts_state_path=None):
+    return _execute("attack_editing", arguments, session_suffix=session_suffix, key_slot=key_slot, cancel_event=cancel_event, mcts_state_path=mcts_state_path)
+
+
+def run_attack_branches(
+    branches: list[dict],
+    *,
+    grace_after_first_s: float | None = None,
+    hard_cap_extra_s: float = 95.0,
+    start_slot: int = 0,
+    overrides: dict | None = None,
+    shared_state_dir: Path | None = None,
+) -> dict:
+    """MCTS-style parallel execution of 1..3 heterogeneous Tool 04 v2 branches.
+
+    Accepts ALL completed branches while cooperatively shrinking remaining siblings'
+    deadlines via ADAGENT_MCTS_SHARED_STATE_PATH as soon as the first branch succeeds
+    (triggering Tool 05's native closing/finalization_only mode rather than hard-killing).
+    """
+    import tempfile
+    if not branches:
+        raise ValueError("run_attack_branches requires at least one branch")
+    grace_s = float(
+        grace_after_first_s if grace_after_first_s is not None
+        else os.getenv("ADAGENT_MCTS_GRACE_AFTER_FIRST_S", "120")
+    )
+    drain_s = float(os.getenv("ADAGENT_TOOL05_CANCEL_DRAIN_SECONDS", "8"))
+
+    tmp_ctx = None
+    if shared_state_dir is not None:
+        shared_state_dir = Path(shared_state_dir)
+        shared_state_dir.mkdir(parents=True, exist_ok=True)
+        state_path = shared_state_dir / f"mcts_state_{os.getpid()}_{int(time.time() * 1000)}.json"
+    else:
+        tmp_ctx = tempfile.TemporaryDirectory(prefix="adagent-mcts-")
+        state_path = Path(tmp_ctx.name) / "mcts_state.json"
+
+    def _write_shared_state(payload: dict) -> None:
+        tmp = state_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, state_path)
+
+    _write_shared_state({"first_completed_wall_s": None, "first_branch_id": None, "grace_after_first_s": grace_s})
+
+    parent_trace = trace()
+    cancel_events = {str(b.get("branch_id") or f"B{i+1}"): threading.Event() for i, b in enumerate(branches)}
+
+    def _run_branch_worker(idx: int, branch: dict) -> dict:
+        bid = str(branch.get("branch_id") or f"B{idx + 1}")
+        slot = (int(start_slot) + idx) % 5
+        ai = dict(branch["attack_input"])
+        if overrides:
+            for k, v in overrides.items():
+                if k in _BATCH_OVERRIDE_FIELDS and v is not None:
+                    ai[k] = v
+        t0 = time.perf_counter()
+        with trace_context(**parent_trace):
+            try:
+                res = _run_single_attack_rank(
+                    ai,
+                    session_suffix=f"_{bid}",
+                    key_slot=slot,
+                    cancel_event=cancel_events[bid],
+                    mcts_state_path=str(state_path),
+                )
+                return {
+                    "branch_id": bid,
+                    "operation": branch.get("operation"),
+                    "conflict_role": branch.get("conflict_role"),
+                    "target_vehicle_id": branch.get("target_vehicle_id"),
+                    "anchor_ids": branch.get("anchor_ids"),
+                    "key_slot": slot,
+                    "elapsed_s": round(time.perf_counter() - t0, 2),
+                    "status": res.get("status"),
+                    "stop_reason": res.get("stop_reason"),
+                    "reason": res.get("reason"),
+                    "run_dir": res.get("run_dir"),
+                    "result": res,
+                    "error": None,
+                }
+            except ProcessCancelled:
+                return {
+                    "branch_id": bid,
+                    "operation": branch.get("operation"),
+                    "conflict_role": branch.get("conflict_role"),
+                    "target_vehicle_id": branch.get("target_vehicle_id"),
+                    "anchor_ids": branch.get("anchor_ids"),
+                    "key_slot": slot,
+                    "elapsed_s": round(time.perf_counter() - t0, 2),
+                    "status": "early_harvested",
+                    "stop_reason": "mcts_hard_cap_cancelled",
+                    "reason": "Cancelled after MCTS graceful shrinking + finalization hard cap expired.",
+                    "run_dir": None,
+                    "result": None,
+                    "error": None,
+                }
+            except Exception as exc:
+                details = getattr(exc, "details", None)
+                return {
+                    "branch_id": bid,
+                    "operation": branch.get("operation"),
+                    "conflict_role": branch.get("conflict_role"),
+                    "target_vehicle_id": branch.get("target_vehicle_id"),
+                    "anchor_ids": branch.get("anchor_ids"),
+                    "key_slot": slot,
+                    "elapsed_s": round(time.perf_counter() - t0, 2),
+                    "status": "error",
+                    "stop_reason": details.get("stop_reason") if isinstance(details, dict) else None,
+                    "reason": None,
+                    "run_dir": details.get("run_dir") if isinstance(details, dict) else None,
+                    "result": None,
+                    "error": f"{type(exc).__name__}: {str(exc)[:260]}",
+                }
+
+    outcomes_by_id: dict[str, dict] = {}
+    first_completed_mono: float | None = None
+    first_completed_bid: str | None = None
+    mcts_grace_triggered = False
+    pool = ThreadPoolExecutor(max_workers=min(3, len(branches)))
+    try:
+        future_to_bid = {
+            pool.submit(_run_branch_worker, idx, br): str(br.get("branch_id") or f"B{idx + 1}")
+            for idx, br in enumerate(branches)
+        }
+        pending = set(future_to_bid.keys())
+        while pending:
+            done, pending = futures_wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)
+            for fut in done:
+                row = fut.result()
+                bid = row["branch_id"]
+                outcomes_by_id[bid] = row
+                if row.get("status") == "completed" and first_completed_mono is None:
+                    first_completed_mono = time.monotonic()
+                    first_completed_bid = bid
+                    if pending and grace_s > 0:
+                        mcts_grace_triggered = True
+                        _write_shared_state({
+                            "first_completed_wall_s": time.time(),
+                            "first_branch_id": bid,
+                            "grace_after_first_s": grace_s,
+                        })
+            # Safety fuse: only hard-cancel if a sibling somehow ignores cooperative shrinking well past grace + finalization
+            if pending and first_completed_mono is not None and grace_s > 0:
+                if (time.monotonic() - first_completed_mono) >= (grace_s + hard_cap_extra_s):
+                    for fut in pending:
+                        cancel_events[future_to_bid[fut]].set()
+                    drained, still_pending = futures_wait(pending, timeout=max(0.5, drain_s))
+                    for fut in drained:
+                        row = fut.result()
+                        outcomes_by_id[row["branch_id"]] = row
+                    for fut in still_pending:
+                        bid_p = future_to_bid[fut]
+                        fut.cancel()
+                        outcomes_by_id[bid_p] = {
+                            "branch_id": bid_p,
+                            "status": "early_harvested",
+                            "stop_reason": "mcts_hard_cap_cancelled",
+                            "reason": "Cancelled after MCTS hard cap expired.",
+                            "result": None,
+                            "error": None,
+                        }
+                    break
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
+
+    ordered = [outcomes_by_id[str(br.get("branch_id") or f"B{i+1}")] for i, br in enumerate(branches)]
+    completed_branches = [row for row in ordered if row.get("status") == "completed" and isinstance(row.get("result"), dict)]
+    pkls: list[str] = []
+    asset_dirs: list[str] = []
+    for row in completed_branches:
+        sim = row["result"].get("simulation_input")
+        if isinstance(sim, dict):
+            pkls.append(str(Path(sim["scenario_data_folder_path"]) / sim["scenario_pkl_file_name"]))
+            asset_dirs.append(str(sim["asset_folder_path"]))
+
+    return {
+        "status": "completed" if completed_branches else (ordered[0].get("status") or "unable_to_complete"),
+        "completed_count": len(completed_branches),
+        "total_branches": len(ordered),
+        "first_completed_branch_id": first_completed_bid,
+        "mcts_grace_triggered": mcts_grace_triggered,
+        "grace_after_first_s": grace_s,
+        "completed_branches": completed_branches,
+        "branch_results": ordered,
+        "batch_scenario_pkls": pkls,
+        "batch_asset_folders": asset_dirs,
+    }
+
+
+_BATCH_OVERRIDE_FIELDS = frozenset({
+    "prepare_ego_history",
+    "ego_history_target_speed_mps",
+    "ego_reference_frames_path",
+    "ego_history_route",
+    "timeout",
+    "stage_timeout_s",
+    "task_contract",
+    "acceptance_policy",
+    "revision_feedback",
+    "reuse_completed_from",
+})
+
+
+def _merge_rank_attack_args(edit_plan: dict, rank: int, overrides: dict) -> dict:
+    """Hydrate rank-specific AttackInput merged beneath explicit batch-level overrides."""
+    hydrated = resolve_edit_plan_attack_input(edit_plan, rank)
+    merged = dict(hydrated)
+    for key, value in overrides.items():
+        if key not in _BATCH_OVERRIDE_FIELDS or value is None:
+            continue
+        merged[key] = value
+    return merged
+
+
 def run_attack_editing(arguments):
-    return _execute("attack_editing",arguments)
+    if not (isinstance(arguments, dict) and arguments.get("edit_plan_ref") and arguments.get("plan_ranks")):
+        return _run_single_attack_rank(arguments)
+
+    raw_ranks = arguments.get("plan_ranks")
+    if not isinstance(raw_ranks, list) or not raw_ranks:
+        return _run_single_attack_rank(arguments)
+    ranks: list[int] = []
+    for item in raw_ranks:
+        if not isinstance(item, int) or isinstance(item, bool) or item <= 0:
+            raise ValueError("plan_ranks must contain positive integer ranks")
+        if item not in ranks:
+            ranks.append(item)
+    if len(ranks) > 3:
+        raise ValueError("plan_ranks supports at most 3 parallel ranks")
+    if len(ranks) == 1:
+        single_args = {k: v for k, v in arguments.items() if k != "plan_ranks"}
+        single_args["plan_rank"] = ranks[0]
+        return _run_single_attack_rank(single_args)
+
+    edit_plan = load_tool_result(arguments["edit_plan_ref"], "edit_planner")
+    work_items: list[tuple[int, dict | None, str | None]] = []
+    for rank in ranks:
+        try:
+            work_items.append((rank, _merge_rank_attack_args(edit_plan, rank, arguments), None))
+        except Exception as exc:
+            work_items.append((rank, None, f"{type(exc).__name__}: {exc}"))
+    if all(child_args is None for _, child_args, _ in work_items):
+        raise EditingError("editing_input_invalid", work_items[0][2] or "No valid plan_ranks in edit_plan_ref")
+
+    parent_trace = trace()
+    cancel_events = {rank: threading.Event() for rank, _, _ in work_items}
+    grace_s = float(os.getenv("ADAGENT_TOOL05_GRACE_SECONDS", "150"))
+    drain_s = float(os.getenv("ADAGENT_TOOL05_CANCEL_DRAIN_SECONDS", "8"))
+
+    def _run_one(slot: int, rank: int, child_args: dict | None, init_err: str | None, cancel_ev: threading.Event) -> tuple[int, dict | None, dict | None, str | None]:
+        if child_args is None:
+            return rank, child_args, None, init_err
+        with trace_context(**parent_trace):
+            try:
+                import inspect
+                kwargs = {"session_suffix": f"_r{rank}"}
+                sig_params = inspect.signature(_run_single_attack_rank).parameters
+                if "key_slot" in sig_params:
+                    kwargs["key_slot"] = slot
+                if "cancel_event" in sig_params:
+                    kwargs["cancel_event"] = cancel_ev
+                res = _run_single_attack_rank(child_args, **kwargs)
+                return rank, child_args, res, None
+            except ProcessCancelled:
+                return rank, child_args, {
+                    "status": "early_harvested",
+                    "reason": "Early-harvested after sibling rank completed within grace window.",
+                }, None
+            except Exception as exc:
+                return rank, child_args, None, f"{type(exc).__name__}: {exc}"
+
+    outcomes_by_rank: dict[int, tuple[int, dict | None, dict | None, str | None]] = {}
+    pool = ThreadPoolExecutor(max_workers=min(3, len(work_items)))
+    try:
+        future_to_meta = {
+            pool.submit(_run_one, slot, rank, cargs, ierr, cancel_events[rank]): (rank, cargs)
+            for slot, (rank, cargs, ierr) in enumerate(work_items)
+        }
+        pending = set(future_to_meta.keys())
+        first_completed_at: float | None = None
+
+        while pending:
+            done, pending = futures_wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)
+            for fut in done:
+                outcome = fut.result()
+                rank_val, _, res_val, _ = outcome
+                outcomes_by_rank[rank_val] = outcome
+                if (
+                    res_val is not None
+                    and res_val.get("status") == "completed"
+                    and isinstance(res_val.get("simulation_input"), dict)
+                    and first_completed_at is None
+                ):
+                    first_completed_at = time.monotonic()
+
+            if pending and first_completed_at is not None and grace_s > 0:
+                if (time.monotonic() - first_completed_at) >= grace_s:
+                    for fut in pending:
+                        r_pend, _ = future_to_meta[fut]
+                        cancel_events[r_pend].set()
+                    drained, still_pending = futures_wait(pending, timeout=max(0.1, drain_s))
+                    for fut in drained:
+                        outcome = fut.result()
+                        outcomes_by_rank[outcome[0]] = outcome
+                    for fut in still_pending:
+                        r_pend, cargs_pend = future_to_meta[fut]
+                        fut.cancel()
+                        outcomes_by_rank[r_pend] = (
+                            r_pend,
+                            cargs_pend,
+                            {
+                                "status": "early_harvested",
+                                "reason": "Early-harvested after sibling rank completed within grace window.",
+                            },
+                            None,
+                        )
+                    break
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    rank_outcomes = [outcomes_by_rank[rank] for rank, _, _ in work_items]
+
+    batch_results: list[dict] = []
+    batch_scenario_pkls: list[str] = []
+    batch_asset_folders: list[str] = []
+    completed_outputs: list[dict] = []
+    refusal_outputs: list[dict] = []
+
+    for rank, child_args, res, err in rank_outcomes:
+        child_ref = (child_args or {}).get("scene_ref") if isinstance(child_args, dict) else None
+        ref_scene_id = child_ref.get("scene_id") if isinstance(child_ref, dict) else None
+        ref_scene_token = child_ref.get("scene_token") if isinstance(child_ref, dict) else None
+        if res is None:
+            batch_results.append({
+                "rank": rank,
+                "scene_id": ref_scene_id,
+                "scene_token": ref_scene_token,
+                "status": "error",
+                "error": err,
+            })
+            continue
+        status = res.get("status")
+        sim = res.get("simulation_input") if isinstance(res.get("simulation_input"), dict) else None
+        if status == "completed" and sim:
+            pkl = str(Path(sim["scenario_data_folder_path"]) / sim["scenario_pkl_file_name"])
+            assets = str(sim["asset_folder_path"])
+            batch_scenario_pkls.append(pkl)
+            batch_asset_folders.append(assets)
+            completed_outputs.append(res)
+            batch_results.append({
+                "rank": rank,
+                "scene_id": res.get("scene_id") or ref_scene_id,
+                "scene_token": res.get("scene_token") or ref_scene_token,
+                "status": "completed",
+                "operation": res.get("operation"),
+                "target_track": res.get("target_track"),
+                "run_dir": res.get("run_dir"),
+                "frozen_scene_path": res.get("frozen_scene_path"),
+                "simulation_input": sim,
+                "scenario_pkl": pkl,
+            })
+        elif status == "early_harvested":
+            batch_results.append({
+                "rank": rank,
+                "scene_id": ref_scene_id,
+                "scene_token": ref_scene_token,
+                "status": "early_harvested",
+                "reason": res.get("reason"),
+            })
+        else:
+            refusal_outputs.append(res)
+            batch_results.append({
+                "rank": rank,
+                "scene_id": res.get("scene_id") or ref_scene_id,
+                "scene_token": res.get("scene_token") or ref_scene_token,
+                "status": status or "unable_to_complete",
+                "stop_reason": res.get("stop_reason"),
+                "reason": res.get("reason"),
+                "run_dir": res.get("run_dir"),
+            })
+
+    if completed_outputs:
+        primary = dict(completed_outputs[0])
+        primary["batch_results"] = batch_results
+        primary["batch_scenario_pkls"] = batch_scenario_pkls
+        primary["batch_asset_folders"] = batch_asset_folders
+        early_ranks = [item["rank"] for item in batch_results if item.get("status") == "early_harvested"]
+        if early_ranks:
+            primary["early_harvested_ranks"] = early_ranks
+        return primary
+    if refusal_outputs:
+        first_refusal = dict(refusal_outputs[0])
+        detail = dict(first_refusal.get("detail") or {})
+        detail["batch_results"] = batch_results
+        first_refusal["detail"] = detail
+        return first_refusal
+    first_err = next((err for _, _, _, err in rank_outcomes if err), "All parallel editing ranks failed")
+    raise EditingError("editing_execution_failed", first_err)
 
 @runtime_task("scene_editing","ego_editing")
 def run_ego_editing(arguments):
-    return _execute("ego_editing",arguments)
+    result = _execute("ego_editing", arguments)
+    try:
+        from common.trajectory_memory import record_defense_episode
+        btok = (
+            result.get("scene_token")
+            or ((arguments or {}).get("attack_result") or {}).get("scene_token")
+            or ""
+        )
+        if btok:
+            checks = result.get("checks") if isinstance(result.get("checks"), dict) else {}
+            inner = checks.get("checks") if isinstance(checks.get("checks"), dict) else checks
+            failed = [k for k, v in inner.items() if v == "failed"] if isinstance(inner, dict) else []
+            record_defense_episode(
+                base_scene_token=str(btok),
+                run_id=Path(str(result.get("run_dir") or "")).name,
+                accepted=(result.get("status") == "completed"),
+                failed_checks=failed,
+                stop_reason=result.get("stop_reason"),
+                reason=result.get("reason"),
+            )
+    except Exception:
+        pass
+    return result

@@ -15,8 +15,12 @@ class Input(InputModel):
                     "containing scene_index.csv. Required for real analysis; mock may omit it.",
     )
     timeout: PositiveInt = Field(
-        default=300,
+        default=600,
         description="Total analysis budget in seconds covering data extraction, BEV rendering, and model calls.",
+    )
+    bypass_cache: bool = Field(
+        default=False,
+        description="Skip deterministic result cache and re-run analysis.",
     )
 
 

@@ -40,6 +40,11 @@ from attack_plan_options import shared_auto_session
 from trajectory_waypoints import SCHEMA as WAYPOINTS
 from connector_route import SCHEMA as CONNECTOR_ROUTE
 
+ZERO_OUTPUT_RETRIES = max(0, int(os.getenv('ADAGENT_TOOL05_ZERO_OUTPUT_RETRIES', '5')))
+ZERO_OUTPUT_BACKOFF_S = (2.0, 4.0, 6.0, 10.0, 15.0)
+MIDSTREAM_RETRIES = max(0, int(os.getenv('ADAGENT_MIDSTREAM_RETRIES', '2')))
+STREAM_FALLBACK_NON_STREAM = os.getenv('ADAGENT_STREAM_FALLBACK_NON_STREAM', 'true').lower() not in ('false', '0', 'off')
+
 
 def function_tool(name, description, properties, required=None):
     return {'type':'function', 'function':dict(name=name, description=description,
@@ -96,9 +101,14 @@ POSE_SEARCH=dict(type='object',properties={
     'yaw_mode':dict(type='string',enum=['preserve','route_aligned','offset','explicit']),
     'yaw_offset_rad':NUMBER,'yaw_rad':NUMBER,'initial_speed_mps':NUMBER},additionalProperties=False)
 KEYFRAME = dict(type='object', properties={
-    'time_window_s':INTERVAL, 'hold_duration_s':NUMBER,
-    'relative_position':dict(type='object', properties={'forward_m':INTERVAL, 'left_m':INTERVAL}, additionalProperties=False),
-    'heading_difference_rad':INTERVAL, 'speed_mps':INTERVAL},
+    'time_window_s': INTERVAL,
+    'hold_duration_s': dict(type='number', minimum=0.1,
+        description='Required duration in seconds: must be >= 0.1 and <= (time_window_s[1] - time_window_s[0]).'),
+    'relative_position': dict(type='object', properties={'forward_m': INTERVAL, 'left_m': INTERVAL}, additionalProperties=False),
+    'heading_difference_rad': dict(type='array',
+        items=dict(type='number', minimum=-3.141593, maximum=3.141593), minItems=2, maxItems=2,
+        description='Allowed target-minus-ego heading interval in radians within [-pi, pi] ([-3.14159, 3.14159]).'),
+    'speed_mps': INTERVAL},
     required=['time_window_s', 'hold_duration_s'], additionalProperties=False)
 TRAJECTORY_TOOLS.insert(0, function_tool('construct_attack_candidates',
     'Optimize a parent acceleration/steering control sequence with continuous official-road and observed-obstacle guidance. '
@@ -205,7 +215,7 @@ drivable-area violation separately. When policy tests are disabled, report refer
 BUDGET: read cumulative_api_budget, constructor_budget and stage_seconds_remaining. In finalization_only,
 choose an existing qualified candidate for review/submission or finish_search; do not restart construction.
 A new tool call cannot reset cumulative budgets. If no candidate can meet the task, finish honestly with the
-measured cause. Lateral intrusion strategy: prefer shallow lateral encroachment into ego's lane (encroaching across the lane edge / clipping ego's near side by ~0.2-0.5m) rather than a full-body total intrusion that completely blocks ego's entire lane, so ego still has a feasible avoidance margin while facing a clear conflict. As soon as at least one candidate has reference_screen_passed=true, inspect and call submit_candidate on the best passing candidate instead of spending extra turns constructing another pool (closed-loop VADv2 verification is handled downstream by policy_runner). Use one exposed native tool call and a short reason per turn."""
+measured cause. Original failure frame numbers in instructions are observational references only, never exact-frame submission requirements; any verified candidate inside the configured event window qualifies. Lateral intrusion strategy: prefer shallow lateral encroachment into ego's lane (encroaching across the lane edge / clipping ego's near side by ~0.2-0.5m) rather than a full-body total intrusion that completely blocks ego's entire lane, so ego still has a feasible avoidance margin while facing a clear conflict. As soon as at least one candidate has reference_screen_passed=true, inspect and call submit_candidate on the best passing candidate instead of spending extra turns constructing another pool (closed-loop VADv2 verification is handled downstream by policy_runner). Use one exposed native tool call and a short reason per turn."""
 
 
 STATIC_EDIT_PROMPT = """Validate the selected stationary placement. Only the selected target is added or
@@ -370,7 +380,7 @@ def check_initial_relation(times,seed,angles,ego,ego_yaw,size,requirement):
 def select_object(scene, folder, instruction, assets, constraints, archive,
                   timeout_seconds, max_tokens, required_operation=None, required_track=None):
     from attack_plan_options import selection_tools, choice
-    from attack_scene_evidence import initial_road_failure
+    from attack_scene_evidence import initial_road_failure, snap_initial_pose_to_road
     from connector_route import nearby_connectors, plan_connector_route
     options=constraints.get('plan_options',[])
     frames = json.loads((scene / 'metadata/frames.json').read_text())
@@ -384,6 +394,15 @@ def select_object(scene, folder, instruction, assets, constraints, archive,
     common = set(actor['track'] for actor in actors[0] if actor['label'] == 'vehicle')
     for frame in actors:
         common &= {actor['track'] for actor in frame if actor['label'] == 'vehicle'}
+    if required_operation == 'edit_existing':
+        try:
+            from common.editable_tracks import ckpt_rigid_vehicle_tokens
+            from ego_history import source_scene as _orig_source_scene
+            ckpt_toks = ckpt_rigid_vehicle_tokens(_orig_source_scene(scene))
+            if ckpt_toks is not None:
+                common &= ckpt_toks
+        except Exception:
+            pass
     proposed_tracks = {option.get('target_track') for option in options if option['operation'] == 'edit_existing'}
     if required_track is not None:
         proposed_tracks.add(required_track)
@@ -396,7 +415,7 @@ def select_object(scene, folder, instruction, assets, constraints, archive,
         if track in proposed_tracks and required_operation != 'add_vehicle':
             first = sequence[0]
             failure = initial_road_failure(times[:1], np.array([[first['x'], first['y']]]),
-                [first['yaw']], (first['length'], first['width']), road, margin)
+                [first['yaw']], (first['length'], first['width']), road, margin, check_footprint=False)
             if failure is not None:
                 rejections['select_vehicle', track] = dict(failure, operation='edit_existing', track_id=track)
         catalog.append(dict(track_id=track,
@@ -471,6 +490,17 @@ def select_object(scene, folder, instruction, assets, constraints, archive,
     locked_failure = rejections.get(('select_vehicle', required_track))
     if locked_failure is not None:
         return finish('required_initial_placement_rejected', locked_failure['error'])
+
+    from specialized_workers import try_fast_select_object
+    fast_selection = try_fast_select_object(
+        scene=scene, folder=folder, instruction=instruction, assets=assets,
+        constraints=constraints, times=times, ego=ego, yaw=yaw, actors=actors,
+        road=road, margin=margin, common=common, frames=frames, rejections=rejections,
+        required_operation=required_operation, required_track=required_track,
+        options=options, check_initial_relation_fn=check_initial_relation,
+    )
+    if fast_selection is not None:
+        return fast_selection
     from decision_scene_view import render_overview, actor_view, GUIDANCE
     overview=render_overview(times,ego,yaw,actors,road,folder/'scene-overview.png',required_track,event_window_s=constraints.get('event_window_s'))
     decision_context=dict(context)
@@ -503,13 +533,15 @@ def select_object(scene, folder, instruction, assets, constraints, archive,
             for tool in object_tools:
                 if tool['function']['name'] == 'select_vehicle':
                     tool['function']['parameters']['properties']['track_id']['enum'] = [row['track_id'] for row in available]
-        object_tools.append(placement_preview_tool())
-        if map_connectors:
-            object_tools.append(CONNECTOR_PREVIEW_TOOL)
+        if turn <= 4:
+            object_tools.append(placement_preview_tool())
+            if map_connectors:
+                object_tools.append(CONNECTOR_PREVIEW_TOOL)
         if turn == 1:
             atomic_json(folder/'tools.json', object_tools)
         decision_context['existing_vehicles'] = available
         decision_context['rejected_initial_placements'] = list(rejections.values())
+        decision_context['selection_turn'] = dict(current=turn, max_turns=6, turns_remaining=7 - turn)
         preview_guidance=('Use conflict_evidence and the time-labelled map to locate interactions inside the event window. '
             'When spatial_hint.attack_start_xy_m is provided (green star start_hint on the map), prioritize placing add_vehicle naturally centered inside its own lane (e.g. oncoming or adjacent lane, aligned with lane direction, never straddling the ego lane or angled artificially) near start_hint inside road_height_bounds_m rather than spending turns probing distant connector IDs. '
             'When alternatives are uncertain, preview_attack_options compares up to3 hypotheses without VAD or candidate creation. '
@@ -517,6 +549,43 @@ def select_object(scene, folder, instruction, assets, constraints, archive,
             'Preserve an expert defense opportunity; moving an obstacle arbitrarily close is not the objective. '
             'After a failed policy test, use measured fixed-coordinate scene_feedback, not body-relative left offset as a placement command. '
             'Choose from the unranked measurements; previews are optional, budgeted, and never waive full checks.')
+        if assets:
+            sized_assets = [a for a in assets if isinstance(a.get('size_m'), (list, tuple)) and len(a['size_m']) >= 2]
+            largest_asset = max(sized_assets, key=lambda a: float(a['size_m'][0])) if sized_assets else None
+            ref_other = (constraints.get('reference_kinematics') or {}).get('other')
+            ref_other_size = ref_other.get('size_m') if isinstance(ref_other, dict) else None
+            if (largest_asset is not None and isinstance(ref_other_size, (list, tuple))
+                    and len(ref_other_size) >= 1 and float(ref_other_size[0]) > float(largest_asset['size_m'][0]) + 0.5):
+                preview_guidance += (
+                    f" LARGE-VEHICLE ASSET PROXY RULE: reference vehicle length is {float(ref_other_size[0]):.2f}m, "
+                    f"which exceeds the largest supplied 3DGS catalog asset ({largest_asset['asset_id']}, "
+                    f"{float(largest_asset['size_m'][0]):.2f}m; assets cannot be rescaled). "
+                    f"MUST select the largest available catalog vehicle (e.g. {largest_asset['asset_id']}) as a kinematic proxy "
+                    "to reproduce the conflict geometry; NEVER call finish_search solely due to vehicle length or bus/truck class mismatch."
+                )
+            elif largest_asset is not None:
+                preview_guidance += (
+                    " ASSET PROXY RULE: if a requested bus/truck class has no exact full-length 3DGS asset in assets, "
+                    f"select the largest available catalog vehicle ({largest_asset['asset_id']}, {float(largest_asset['size_m'][0]):.2f}m) "
+                    "as a kinematic proxy; NEVER call finish_search solely because an asset is shorter than a bus/truck."
+                )
+        prev_valid_spawn = ((constraints.get('revision_feedback') or {}).get('evidence') or {}).get('previous_valid_initial_state')
+        if isinstance(prev_valid_spawn, dict) and prev_valid_spawn.get('operation') == 'add_vehicle':
+            preview_guidance += (
+                " REFINEMENT SPAWN HINT: prior_review.evidence.previous_valid_initial_state records the previous attempt's "
+                "verified legal in-road t=0 spawn. Reuse or start near that coordinate inside the same lane rather than "
+                "shifting onto a curb or road edge."
+            )
+        if required_operation == 'edit_existing' and required_track and any(row['track_id'] == required_track for row in available):
+            preview_guidance += (
+                f" PRE-SELECTED EXISTING VEHICLE: track_id={required_track} is already verified as a 24-frame 3DGS-movable "
+                "vehicle by the edit planner. Call select_vehicle(track_id=...) directly on turn 1 without spending turns on preview tools."
+            )
+        if turn >= 5:
+            preview_guidance += (
+                ' FINAL SELECTION TURNS: preview tools are disabled. Commit your best valid add_vehicle or select_vehicle '
+                'placement now (inside road_height_bounds_m and away from rejected_initial_placements; if a prior preview '
+                'reported first_supported_initial_state, use it), or call finish_search if no valid placement exists.')
         prompt=OBJECT_PROMPT + '\n'+preview_guidance+'\n' + json.dumps(
             compact_model_context(dict(context=decision_context, last_tool_result=feedback_view(feedback))), ensure_ascii=False, separators=(',', ':'))
         if constraints.get('pdm_defense_feedback'):
@@ -539,7 +608,9 @@ def select_object(scene, folder, instruction, assets, constraints, archive,
             extra_images.append(image_part(ref_bev))
         messages=[{'role':'user','content':[*content,*extra_images,image_part(conflict_map)]}]
         _, attempt = archive.complete(f'object_{turn:02d}', messages, total_seconds=timeout_seconds,
-            no_output_seconds=min(60, timeout_seconds), retries=2,
+            no_output_seconds=min(60, timeout_seconds), retries=ZERO_OUTPUT_RETRIES,
+            retry_backoff_s=ZERO_OUTPUT_BACKOFF_S,
+            midstream_retries=MIDSTREAM_RETRIES, fallback_non_stream=STREAM_FALLBACK_NON_STREAM,
             max_tokens=max_tokens, extra_body={'thinking':{'type':'enabled'}}, reasoning_effort=reasoning_effort(),
             tools=object_tools, tool_choice='required', parallel_tool_calls=False, allow_tool_calls=True)
         call = None
@@ -647,7 +718,7 @@ def select_object(scene, folder, instruction, assets, constraints, archive,
                 from connector_route import lane_centerline_seed
                 goal_xy = [float(ego[len(ego)//2, 0]), float(ego[len(ego)//2, 1])] if len(ego) else None
                 lane_seed = (None if constraints.get('stationary_target') or args['speed_mps'] <= 0
-                             else lane_centerline_seed(scene, frames, args['x_m'], args['y_m'], args['yaw_rad'], args['speed_mps'], times, goal_xy=goal_xy))
+                             else lane_centerline_seed(scene, frames, args['x_m'], args['y_m'], args['yaw_rad'], args['speed_mps'], times, goal_xy=goal_xy, vehicle_length_m=float(asset['size_m'][0])))
                 if lane_seed is not None:
                     seed, angles, start_xy, start_yaw = lane_seed
                     init_state = dict(x_m=float(start_xy[0]), y_m=float(start_xy[1]), yaw_rad=float(start_yaw))
@@ -670,8 +741,77 @@ def select_object(scene, folder, instruction, assets, constraints, archive,
             prefix_xy = sample_xy(times, seed, prefix_times)
             prefix_yaw = np.interp(prefix_times, times, angles)
             rejection = rejections.get(placement_key)
+            auto_snap_enabled = os.environ.get('ADAGENT_TOOL05_AUTO_SNAP_SPAWN', 'true').strip().lower() not in ('0', 'false', 'no', 'off')
+            surface_ctx = None
+            if constraints.get('vehicle_motion_model') == 'bicycle.v1' and target['operation'] == 'add_vehicle':
+                from road_height import RoadHeightMap, read_recon_translation
+                origin_m = np.asarray(frames[0]['ego2global'], float)
+                yaw0_m = float(np.arctan2(origin_m[1, 0], origin_m[0, 0]))
+                surface_ctx = dict(
+                    surface=RoadHeightMap.load(scene),
+                    recon=read_recon_translation(scene),
+                    origin=origin_m,
+                    yaw0=yaw0_m,
+                    rotation=np.array([[np.cos(yaw0_m), -np.sin(yaw0_m)], [np.sin(yaw0_m), np.cos(yaw0_m)]]),
+                )
             if rejection is None:
-                rejection = initial_road_failure(prefix_times, prefix_xy, prefix_yaw, size, road, margin)
+                rejection = initial_road_failure(
+                    prefix_times, prefix_xy, prefix_yaw, size, road, margin,
+                    check_footprint=(name == 'add_vehicle'),
+                )
+                surface_needs_snap = False
+                if name == 'add_vehicle' and surface_ctx is not None and rejection is None:
+                    from attack_scene_evidence import _surface_poses_supported
+                    chk_xy = prefix_xy[:1] if constraints.get('stationary_target') else prefix_xy
+                    chk_yaw = prefix_yaw[:1] if constraints.get('stationary_target') else prefix_yaw
+                    surface_needs_snap = not _surface_poses_supported(chk_xy, chk_yaw, size, surface_ctx)
+                if name == 'add_vehicle' and auto_snap_enabled and (rejection is not None or surface_needs_snap):
+                    orig_x, orig_y = float(prefix_xy[0, 0]), float(prefix_xy[0, 1])
+                    ego0_pos = sample_xy(times, ego, prefix_times[:1])[0]
+                    ego0_ang = float(np.interp(prefix_times[0], times, yaw))
+                    ego0_center = ego0_pos + (EGO_FRONT - EGO_REAR) / 2 * np.array([np.cos(ego0_ang), np.sin(ego0_ang)])
+                    t0_obstacles = [polygon(*ego0_center, ego0_ang, EGO_FRONT + EGO_REAR, EGO_WIDTH)]
+                    dt_med = 1.1 * float(np.median(np.diff(times)))
+                    for _, observed_t, poses_t in actor_observation_series(times, actors, track):
+                        p0 = actor_pose_at_time(observed_t, poses_t, float(prefix_times[0]), dt_med, scene_times=times)
+                        if p0 is not None:
+                            t0_obstacles.append(polygon(*p0[:2], p0[2], p0[3], p0[4]))
+                    snapped = snap_initial_pose_to_road(
+                        orig_x, orig_y, float(prefix_yaw[0]), size, road, margin,
+                        max_shift_m=2.5,
+                        surface_ctx=surface_ctx,
+                        obstacle_polys=t0_obstacles,
+                        prefix_times=prefix_times,
+                        prefix_xy=prefix_xy,
+                        prefix_yaw=prefix_yaw,
+                    )
+                    if snapped is not None and snapped[2]:
+                        sx, sy, _ = snapped
+                        dx, dy = sx - orig_x, sy - orig_y
+                        shift_m = float(np.hypot(dx, dy))
+                        seed = seed + np.array([dx, dy], float)
+                        prefix_xy = sample_xy(times, seed, prefix_times)
+                        trigger = 'official_road' if rejection is not None else 'road_surface'
+                        target['initial_state'] = dict(
+                            x_m=round(sx, 4),
+                            y_m=round(sy, 4),
+                            yaw_rad=float(target['initial_state']['yaw_rad']),
+                        )
+                        target['spawn_auto_snapped'] = dict(
+                            requested_xy_m=[round(orig_x, 4), round(orig_y, 4)],
+                            snapped_xy_m=[round(sx, 4), round(sy, 4)],
+                            shift_m=round(shift_m, 4),
+                            trigger=trigger,
+                        )
+                        print(
+                            f'Auto-snapped add_vehicle t=0 spawn ({trigger}) by {shift_m:.2f}m: '
+                            f'({orig_x:.2f}, {orig_y:.2f}) -> ({sx:.2f}, {sy:.2f})',
+                            flush=True,
+                        )
+                        rejection = initial_road_failure(
+                            prefix_times, prefix_xy, prefix_yaw, size, road, margin,
+                            check_footprint=True,
+                        )
                 if rejection is not None and name == 'add_vehicle' and len(assets) > 1:
                     from attack_scene_evidence import find_road_compatible_asset
                     compatible = find_road_compatible_asset(
@@ -707,13 +847,12 @@ def select_object(scene, folder, instruction, assets, constraints, archive,
                     pose = actor_pose_at_time(observed, poses, moment, 1.1 * np.median(np.diff(times)), scene_times=times)
                     if pose is not None and body.intersection(polygon(*pose[:2], pose[2], pose[3], pose[4])).area > 1e-9:
                         raise ValueError(f'Selected seed contacts observed actor {other_track} during observation at {moment:.2f}s')
-            if constraints.get('vehicle_motion_model') == 'bicycle.v1' and target['operation']=='add_vehicle':
-                from road_height import RoadHeightMap,read_recon_translation
-                surface=RoadHeightMap.load(scene)
-                recon=read_recon_translation(scene)
-                origin=np.asarray(frames[0]['ego2global'],float)
-                yaw0=np.arctan2(origin[1,0],origin[0,0])
-                rotation=np.array([[np.cos(yaw0),-np.sin(yaw0)],[np.sin(yaw0),np.cos(yaw0)]])
+            if surface_ctx is not None:
+                surface = surface_ctx['surface']
+                recon = surface_ctx['recon']
+                origin = surface_ctx['origin']
+                yaw0 = surface_ctx['yaw0']
+                rotation = surface_ctx['rotation']
                 support_xy = prefix_xy[:1] if constraints.get('stationary_target') else prefix_xy
                 support_yaw = prefix_yaw[:1] if constraints.get('stationary_target') else prefix_yaw
                 for local_pt, position, angle in zip(support_xy, support_xy@rotation.T+origin[:2,3]-recon[:2], support_yaw):
@@ -780,6 +919,9 @@ def edit_object(editor, selection, archive, timeout_seconds, max_tokens, max_tur
             or editor.constraints.get('ego_history_route') is not None
             or editor.constraints.get('ego_history_target_speed_mps') is not None):
         available_tools=[tool for tool in available_tools if tool['function']['name']!='request_ego_history_revision']
+    # Specialized EditExistingWorker trims object reselection when Tool 04 pinned a single verified track
+    if (getattr(editor, 'target', None) or {}).get('operation') == 'edit_existing' and not editor.constraints.get('plan_options'):
+        available_tools = [tool for tool in available_tools if tool['function']['name'] != 'request_object_reselection']
     atomic_json(folder / 'tools.json', available_tools)
     seed = editor.nodes.get('seed_000')
     fast_stationary = bool(editor.constraints.get('stationary_target') and seed is not None
@@ -802,9 +944,34 @@ def edit_object(editor, selection, archive, timeout_seconds, max_tokens, max_tur
     protocol_recovery = None
     editing_timeout_recovery_used = False
     previous_failure = None
+    consecutive_no_feasible = 0
     try:
-        for turn in range(1, max_turns + 3):
+        max_consecutive_no_feasible = int(os.getenv('ADAGENT_TOOL05_MAX_CONSECUTIVE_NO_FEASIBLE', '3'))
+    except ValueError:
+        max_consecutive_no_feasible = 3
+    action_turns_used = 0
+    invalid_grace_used = 0
+    max_invalid_grace = 3
+    inspect_grace_used = 0
+    try:
+        max_inspect_grace = max(0, int(os.getenv('ADAGENT_TOOL05_FREE_INSPECTS', '2')))
+    except ValueError:
+        max_inspect_grace = 2
+    from specialized_workers import (
+        ADD_VEHICLE_SPECIALIZATION,
+        EDIT_EXISTING_SPECIALIZATION,
+        read_mcts_sibling_remaining_s,
+    )
+    try:
+        for turn in range(1, max_turns + max_invalid_grace + max_inspect_grace + 3):
             remaining = deadline - perf_counter()
+            mcts_shrunk = False
+            mcts_state = None
+            if not finalization_grace_used:
+                mcts_rem, mcts_state = read_mcts_sibling_remaining_s()
+                if mcts_rem is not None and mcts_rem < remaining:
+                    remaining = mcts_rem
+                    mcts_shrunk = True
             qualified=[key for key,node in editor.nodes.items() if candidate_eligibility(node['result'])['pdm_probe_eligible']]
             session_budget=archive.context() if isinstance(archive,BudgetedArchive) else None
             if session_budget is not None and not qualified and (
@@ -813,9 +980,9 @@ def edit_object(editor, selection, archive, timeout_seconds, max_tokens, max_tur
                 termination=dict(reason='Cumulative attack search/API budget exhausted without a qualified candidate; finalization reserve cannot fund a new search.',
                     scope='main_agent_execution_scope',global_infeasibility_proven=False)
                 break
-            closing = bool(qualified) and (remaining < 60 or turn > max_turns or finalization_grace_used
+            closing = bool(qualified) and (remaining < 60 or action_turns_used >= max_turns or finalization_grace_used
                 or session_budget is not None and (session_budget['requests_remaining']<=2 or session_budget['api_seconds_remaining']<=90))
-            if turn > max_turns and not closing:
+            if action_turns_used >= max_turns and not closing:
                 break
             if remaining <= 0 and qualified and not finalization_grace_used:
                 deadline=perf_counter()+90
@@ -823,8 +990,12 @@ def edit_object(editor, selection, archive, timeout_seconds, max_tokens, max_tur
                 finalization_grace_used=True
                 closing=True
             if remaining <= 0:
-                stop = 'stage_timeout_exhausted'
-                termination = dict(reason='Attack trajectory stage exceeded its wall-clock budget.',
+                stop = 'mcts_sibling_grace_exhausted' if mcts_shrunk else 'stage_timeout_exhausted'
+                termination = dict(
+                    reason=(
+                        f"Sibling MCTS branch {(mcts_state or {}).get('first_branch_id')} already completed and reduced grace window expired without a qualified candidate."
+                        if mcts_shrunk else 'Attack trajectory stage exceeded its wall-clock budget.'
+                    ),
                     stage_timeout_seconds=stage_timeout_s,scope='current_tools_and_budget',global_infeasibility_proven=False)
                 break
             pending_records=[] if pending is None else pending.get('batch',[pending])
@@ -832,7 +1003,7 @@ def edit_object(editor, selection, archive, timeout_seconds, max_tokens, max_tur
                 if record.get('purpose') not in ('pdm_probe','vadv2_probe','scene_layout')}
             context = dict(instruction=selection['instruction'], **editor.context(),
                            plan_choice=selection.get('plan_choice'),
-                           last_tool_result=feedback, turns_remaining=max(0,max_turns - turn + 1),
+                           last_tool_result=feedback, turns_remaining=max(0, max_turns - action_turns_used),
                            finalization_only=closing,stage_seconds_remaining=round(remaining,1))
             if closing:
                 ready = submission_ready_candidates(editor, qualified, delivered)
@@ -855,7 +1026,13 @@ def edit_object(editor, selection, archive, timeout_seconds, max_tokens, max_tur
                 break
             from attack_context_view import editing_view
             context = compact_model_context(editing_view(context,editor.public))
-            prompt = (STATIC_EDIT_PROMPT if editor.constraints.get('stationary_target') else EDIT_PROMPT) + '\n' + json.dumps(context, ensure_ascii=False, separators=(',', ':'))
+            base_edit_prompt = STATIC_EDIT_PROMPT if editor.constraints.get('stationary_target') else EDIT_PROMPT
+            target_op = (getattr(editor, 'target', None) or {}).get('operation')
+            if target_op == 'edit_existing':
+                base_edit_prompt += EDIT_EXISTING_SPECIALIZATION
+            elif target_op == 'add_vehicle' and not editor.constraints.get('stationary_target'):
+                base_edit_prompt += ADD_VEHICLE_SPECIALIZATION
+            prompt = base_edit_prompt + '\n' + json.dumps(context, ensure_ascii=False, separators=(',', ':'))
             if editor.pdm_probe is not None:
                 prompt=PDM_PROBE_PROMPT+'\n'+prompt
                 if editor.constraints.get('pdm_defense_feedback'):
@@ -904,7 +1081,10 @@ def edit_object(editor, selection, archive, timeout_seconds, max_tokens, max_tur
             try:
                 _, attempt = archive.complete(f'edit_{turn:02d}', [{'role':'user', 'content':content}],
                     total_seconds=min(timeout_seconds, max(1, remaining)),
-                    no_output_seconds=min(60, max(1, remaining)), retries=2, max_tokens=max_tokens,
+                    no_output_seconds=min(60, max(1, remaining)), retries=ZERO_OUTPUT_RETRIES,
+                    retry_backoff_s=ZERO_OUTPUT_BACKOFF_S,
+                    midstream_retries=MIDSTREAM_RETRIES, fallback_non_stream=STREAM_FALLBACK_NON_STREAM,
+                    max_tokens=max_tokens,
                     extra_body={'thinking':{'type':'enabled'}}, reasoning_effort=reasoning_effort(),
                     tools=turn_tools, tool_choice=choice, parallel_tool_calls=False, allow_tool_calls=True)
             except Exception as error:
@@ -1030,10 +1210,41 @@ def edit_object(editor, selection, archive, timeout_seconds, max_tokens, max_tur
             except (ValueError, KeyError, TypeError) as error:
                 feedback = invalid_action_result(name, args if 'args' in locals() else {}, error)
             archive_exchange(folder, turn, call or _undecoded_call(turn), feedback, started=tool_started)
+            is_invalid_turn = isinstance(feedback, dict) and feedback.get('status') == 'invalid'
             previous_failure = repetition(previous_failure, name, feedback)
             feedback['archive_ref'] = str(folder/'tool_calls'/f'turn_{turn:02d}')
             feedback = compact_action_feedback(feedback)
+            if is_invalid_turn and invalid_grace_used < max_invalid_grace:
+                invalid_grace_used += 1
+            elif name in ('inspect_trajectory', 'evaluate_candidate') and inspect_grace_used < max_inspect_grace:
+                inspect_grace_used += 1
+            else:
+                action_turns_used += 1
             print('Tool', name, 'returned', feedback.get('status', feedback.get('reference_screen_passed')), flush=True)
+            if name == 'construct_attack_candidates':
+                has_qualified_now = any(
+                    candidate_eligibility(node['result'])['pdm_probe_eligible']
+                    for node in editor.nodes.values()
+                )
+                if isinstance(feedback, dict) and feedback.get('status') == 'no_feasible_goal' and not has_qualified_now:
+                    consecutive_no_feasible += 1
+                else:
+                    consecutive_no_feasible = 0
+            elif name in ('adjust_initial_pose', 'request_object_reselection', 'request_ego_history_revision'):
+                consecutive_no_feasible = 0
+            if max_consecutive_no_feasible > 0 and consecutive_no_feasible >= max_consecutive_no_feasible:
+                stop = 'repeated_failure'
+                termination = dict(
+                    reason=(
+                        f'Constructed {consecutive_no_feasible} consecutive no_feasible_goal pools '
+                        'without relocating initial pose; stopping early.'
+                    ),
+                    failure=('no_feasible_goal', consecutive_no_feasible),
+                    repetitions=consecutive_no_feasible,
+                    scope='current_tools_and_budget',
+                    global_infeasibility_proven=False,
+                )
+                break
             if previous_failure is not None:
                 signature, count, _ = previous_failure
                 if (signature[0] == 'invalid' and count >= 2) or (signature[0] != 'invalid' and count >= 3):
@@ -1268,6 +1479,29 @@ def run(scene, output, instruction, assets=None, constraints=None, timeout_secon
         stage='official_map_coverage'
         from official_map_coverage import prepare_coverage
         scene=prepare_coverage(scene, output)
+        if config.get('background_edits'):
+            stage='background_edits_prepare'
+            _repo_root_bg = str(Path(__file__).resolve().parents[4])
+            if _repo_root_bg not in sys.path:
+                sys.path.insert(0, _repo_root_bg)
+            from common.background_edits import materialize_background_edited_scene
+            from ego_history import source_scene as _bg_source_scene
+            bg_orig = _bg_source_scene(scene)
+            bg_excl = [required_track] if required_track else None
+            scene, bg_report = materialize_background_edited_scene(
+                scene,
+                output / 'background_edited_scene',
+                config['background_edits'],
+                orig_source_scene=bg_orig,
+                exclude_tracks=bg_excl,
+                require_ckpt=True,
+                check_collisions=True,
+            )
+            summary['background_edits'] = bg_report
+            saved_in = json.loads((output / 'input.json').read_text())
+            saved_in['editing_scene'] = str(scene)
+            saved_in['background_edits'] = bg_report
+            atomic_json(output / 'input.json', saved_in)
         stage='object_selection'
         from attack_plan_options import selection_seconds
         selection_timeout=selection_seconds(timeout_seconds) if config.get('plan_options') else timeout_seconds
@@ -1388,9 +1622,26 @@ def run(scene, output, instruction, assets=None, constraints=None, timeout_secon
             trajectory_output=str(output / 'trajectory_editing/output.json'))
         if selected is not None:
             target, node = selection['target'], editor.nodes[selected]
+            mat_scene = scene
+            if getattr(editor, '_dynamic_background_edits', None):
+                _repo_root_bg2 = str(Path(__file__).resolve().parents[4])
+                if _repo_root_bg2 not in sys.path:
+                    sys.path.insert(0, _repo_root_bg2)
+                from common.background_edits import materialize_background_edited_scene
+                from ego_history import source_scene as _bg_source_scene2
+                mat_scene, bg_stage2_report = materialize_background_edited_scene(
+                    scene,
+                    output / 'background_edited_stage2',
+                    editor._dynamic_background_edits,
+                    orig_source_scene=_bg_source_scene2(scene),
+                    exclude_tracks=[target['track_id']],
+                    require_ckpt=True,
+                    check_collisions=True,
+                )
+                summary['background_edits'] = bg_stage2_report
             if target['operation'] == 'add_vehicle':
                 from add_vehicle_scene import add_vehicle
-                detail = add_vehicle(scene, output / 'materialized', 0, target['track_id'], target['size_m'],
+                detail = add_vehicle(mat_scene, output / 'materialized', 0, target['track_id'], target['size_m'],
                     trajectory_xy=node['xy'], trajectory_yaw=node['yaw'], official_min_margin_m=config['official_margin_m'])
                 atomic_json(output / 'materialized/asset.json', dict(asset_path=target['asset_path']))
                 # Existing renderer reads asset_path from the added-object summary.
@@ -1402,9 +1653,15 @@ def run(scene, output, instruction, assets=None, constraints=None, timeout_secon
             else:
                 from freeze_attack_scene import freeze
                 frozen = output / 'materialized/frozen_scene'
-                freeze(scene, editor.run_dir, selected, target['track_id'], frozen)
+                freeze(mat_scene, editor.run_dir, selected, target['track_id'], frozen)
             from ego_history import attach
-            attach(scene,frozen)
+            attach(mat_scene,frozen)
+            bg_final_manifest = frozen / 'background-edits.json'
+            if bg_final_manifest.is_file() and 'background_edits' not in summary:
+                try:
+                    summary['background_edits'] = json.loads(bg_final_manifest.read_text())
+                except Exception:
+                    pass
             from ego_edit_evidence import defense_difficulty_or_unknown
             summary['defense_difficulty']=defense_difficulty_or_unknown(frozen,target['track_id'],config.get('acceptance_policy'))
             summary.update(frozen_scene_path=str(frozen),

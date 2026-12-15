@@ -8,11 +8,11 @@ FIELDS = {
     "failure_analyzer": ("token","result_path","report_path","violation_step","simulation","map_location","evidence_dir","bev_image","failure","kinematics",
                          "environment","verification"),
     "scene_instance_generator": ("target_scene","failure_context","kinematics","source_bev_image","candidates"),
-    "video_retriever": ("video_path","source_file","source_segment","match_score","mode","candidate_id"),
+    "video_retriever": ("video_path","source_file","source_segment","match_score","mode","candidate_id","catalog_summary","retrieval_meta"),
     "edit_planner": ("suitability","reasons","scene_id","scene_token","candidate_id","target_scene",
-                     "failure_context","checks","target_window_s","adapted_plan","retrieval_suggestion","retrieved_bev_image","attack_input"),
-    "attack_vehicle_editor": ("status","stage","mode","run_dir","scene_id","scene_token","operation","plan_choice","shared_history","target_track","selected_candidate_id","frozen_scene_path","frames_path","trajectory_path","provenance_path","submission_path","simulation_input","native_export","rendered_videos"),
-    "policy_runner": ("result_dir","policy_result","collision_report","evaluation_scope","pdm_subscores","policy_behavior_summary","ego_sim_frames_path","rollout_dir","reward_dir","candidate_rewards_present","rlft_training_data","rlft_data_report","pdm_challenge","startup_timing_report"),
+                     "failure_context","checks","target_window_s","adapted_plan","retrieval_suggestion","retrieved_bev_image","attack_input","candidate_evaluations"),
+    "attack_vehicle_editor": ("status","stage","mode","run_dir","scene_id","scene_token","operation","plan_choice","shared_history","target_track","selected_candidate_id","frozen_scene_path","frames_path","trajectory_path","provenance_path","submission_path","simulation_input","native_export","rendered_videos","batch_scenario_pkls","batch_asset_folders"),
+    "policy_runner": ("result_dir","policy_result","collision_report","evaluation_scope","pdm_subscores","policy_behavior_summary","ego_sim_frames_path","rollout_dir","reward_dir","candidate_rewards_present","rlft_training_data","rlft_data_report","pdm_challenge","startup_timing_report","batch_results","staged_scenario_pkl"),
     "failure_case_filter": ("is_failure_case","pdm_scores_file","scene_count","failure_cases","scene_results"),
     "policy_trainer": ("checkpoint","training_mode","log_path","training_audit","data_preparation","work_dir","epochs","final_loss","training_config","export_dir"),
 }
@@ -58,14 +58,51 @@ def summarize(tool, payload):
                 result["available_cameras"]=list(cameras)
         else:
             result["scene_ref"]=deepcopy(scene)
+        alts = payload.get("alternatives")
+        if isinstance(alts, list) and alts:
+            compact_alts = []
+            for alt in alts:
+                if not isinstance(alt, dict):
+                    continue
+                alt_ref = alt.get("scene_ref") if isinstance(alt.get("scene_ref"), dict) else {}
+                compact_alts.append({
+                    "rank": alt.get("rank"),
+                    "scene_token": alt_ref.get("scene_token"),
+                    "scene_id": alt_ref.get("scene_id"),
+                    "match_score": alt.get("match_score"),
+                    **({"catalog_summary": deepcopy(alt["catalog_summary"])} if alt.get("catalog_summary") else {}),
+                })
+            if compact_alts:
+                result["alternatives"] = compact_alts
     elif tool=="edit_planner":
         evidence=payload.get("evidence")
         if isinstance(evidence,dict):
-            result["evidence"]=pick(evidence,("missing_resources","render_error","source_bev_image","retrieved_bev_image","eval_frames","ahead_or_side_vehicle_count","behind_only_vehicle_count","ego_speed_alignment"))
+            result["evidence"]=pick(evidence,("missing_resources","render_error","source_bev_image","retrieved_bev_image","eval_frames","ahead_or_side_vehicle_count","behind_only_vehicle_count","ego_speed_alignment","fast_precheck_rejected","fast_precheck_role"))
+        ready_plans = payload.get("ready_plans")
+        if isinstance(ready_plans, list):
+            compact_plans = []
+            for rp in ready_plans:
+                if not isinstance(rp, dict):
+                    continue
+                atk = rp.get("attack_input") if isinstance(rp.get("attack_input"), dict) else {}
+                compact_plans.append({
+                    "rank": rp.get("rank"),
+                    "scene_id": rp.get("scene_id"),
+                    "scene_token": rp.get("scene_token"),
+                    "ego_speed_alignment": deepcopy(rp.get("ego_speed_alignment")),
+                    "operation": atk.get("operation"),
+                    "target_track": atk.get("target_track"),
+                })
+            result["ready_plans"] = compact_plans
     elif tool == "attack_vehicle_editor":
         if "checks" in payload:
             result["checks"]=check_view(payload["checks"])
         result.update(pick(payload,BUSINESS_FIELDS))
+        if isinstance(payload.get("batch_results"), list):
+            result["batch_results"] = [
+                pick(row, ("rank", "scene_id", "scene_token", "status", "operation", "target_track", "stop_reason", "error", "scenario_pkl"))
+                for row in payload["batch_results"] if isinstance(row, dict)
+            ]
         if "attempts" in payload:
             result["attempt_count"]=len(payload["attempts"])
         # Keep measured recovery feedback, without archived internal requests.
@@ -142,6 +179,8 @@ def compact_state(source):
                 entry["result"]["handoff_hint"]=hint
             if tool=="edit_planner" and isinstance(entry["result"]["result"].get("attack_input"),dict):
                 replace_references("attack_vehicle_editor",entry["result"]["result"]["attack_input"],references)
+                if entry["result"]["result"]["attack_input"].get("reference_kinematics") is not None:
+                    entry["result"]["result"]["attack_input"].pop("reference_kinematics", None)
             references.append((tool,original,reference))
         elif reference and envelope.get("status")=="error":
             error=envelope.get("error",{})
@@ -175,29 +214,72 @@ def compact_state(source):
                     previous["arguments_ref"]=str(input_path)
                 if omitted:
                     previous["argument_fields_omitted"]=omitted
+
+    # Collapse superseded video_retriever and unsuitable edit_planner steps to 1-line digests.
+    latest_vr_idx = max((i for i, e in enumerate(state["history"]) if e.get("tool") == "video_retriever" and e.get("context_view") == "summary"), default=-1)
+    latest_ep_idx = max((i for i, e in enumerate(state["history"]) if e.get("tool") == "edit_planner" and e.get("context_view") == "summary"), default=-1)
+    for i, entry in enumerate(state["history"]):
+        if entry.get("context_view") != "summary":
+            continue
+        tool = entry.get("tool")
+        res_wrap = entry.get("result") or {}
+        res_body = res_wrap.get("result") or {}
+        if tool == "video_retriever" and i < latest_vr_idx:
+            sref = res_body.get("scene_ref") if isinstance(res_body.get("scene_ref"), dict) else {}
+            entry["result"] = {
+                "status": "success",
+                "tool": "video_retriever",
+                "result": {
+                    "scene_token": sref.get("scene_token"),
+                    "match_score": res_body.get("match_score"),
+                    "superseded": True,
+                },
+                "result_ref": entry.get("result_ref"),
+            }
+        elif tool == "edit_planner" and i < latest_ep_idx and res_body.get("suitability") in ("unsuitable", "needs_information"):
+            entry["result"] = {
+                "status": "success",
+                "tool": "edit_planner",
+                "result": {
+                    "suitability": res_body.get("suitability"),
+                    "scene_token": res_body.get("scene_token"),
+                    "reasons": list(res_body.get("reasons") or [])[:1],
+                    "retrieval_suggestion": res_body.get("retrieval_suggestion"),
+                    "superseded": True,
+                },
+                "result_ref": entry.get("result_ref"),
+            }
     return state
 
 HANDOFF_HINTS = {
+    "failure_analyzer": "Handoff: pass result_ref as video_retriever.failure_analysis and edit_planner.failure_analysis.",
     "video_retriever": "Handoff: pass result_ref verbatim as edit_planner.retrieval_result or attack_vehicle_editor.scene_ref; never retype this JSON.",
-    "attack_vehicle_editor": "Handoff: pass result_ref as policy_runner.attack_result (or simulation_input paths + collision_target_track).",
+    "edit_planner": "Handoff: pass result_ref to attack_vehicle_editor.edit_plan_ref.",
+    "attack_vehicle_editor": "Handoff: pass result_ref as policy_runner.attack_result (works for both single-scene and batch_scenario_pkls).",
 }
 
 def replace_references(tool,args,references):
-    field,expected = {
-        "edit_planner":("retrieval_result","video_retriever"),
-        "attack_vehicle_editor":("scene_ref","video_retriever"),
-    }.get(tool,(None,None))
-    if field not in args or not isinstance(args.get(field),dict):
-        return
-    value=args[field]
-    if value.get("status")=="success" and value.get("tool")==expected:
-        value=value.get("result")
-    for name,payload,reference in reversed(references):
-        if name!=expected:
+    field_map = {
+        "video_retriever": [("failure_analysis", "failure_analyzer")],
+        "edit_planner": [
+            ("retrieval_result", "video_retriever"),
+            ("failure_analysis", "failure_analyzer"),
+            ("scenario_result", "scene_instance_generator"),
+        ],
+        "attack_vehicle_editor": [("scene_ref", "video_retriever")],
+    }
+    for field, expected in field_map.get(tool, ()):
+        if field not in args or not isinstance(args.get(field), dict):
             continue
-        matches=value==payload
-        if expected=="video_retriever":
-            matches=matches or value==payload.get("scene_ref") or value=={"scene_ref":payload.get("scene_ref")}
-        if matches:
-            args[field]=reference
-            return
+        value = args[field]
+        if value.get("status") == "success" and value.get("tool") == expected:
+            value = value.get("result")
+        for name, payload, reference in reversed(references):
+            if name != expected:
+                continue
+            matches = value == payload
+            if expected == "video_retriever":
+                matches = matches or value == payload.get("scene_ref") or value == {"scene_ref": payload.get("scene_ref")}
+            if matches:
+                args[field] = reference
+                break

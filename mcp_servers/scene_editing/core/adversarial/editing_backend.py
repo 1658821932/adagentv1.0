@@ -98,6 +98,8 @@ def attack_output(arguments, output_dir):
         constraints['reference_bev_image'] = arguments['reference_bev_image']
     if arguments.get('spatial_hint') is not None:
         constraints['spatial_hint'] = arguments['spatial_hint']
+    if arguments.get('background_edits'):
+        constraints['background_edits'] = arguments['background_edits']
     assets = []
     if arguments.get('vehicle') is not None:
         vehicle = arguments['vehicle']
@@ -260,7 +262,9 @@ def attack_output(arguments, output_dir):
         checks=dict(reference_screen='passed', checks=dict(check_status(result['metrics']['checks']),
             independent_recomputation='passed'), report_path=str(output_dir/'attack-independent.json'),
             physical_avoidance='undetermined'),
-        annotation_changes=dict(result['annotation_changes'],native_export_report_path=str(output_dir/'native_attack/export-report.json')), simulation_input=native['simulation_input'], native_export=native_export_view(native), rendered_videos={},
+        annotation_changes=dict(result['annotation_changes'],native_export_report_path=str(output_dir/'native_attack/export-report.json')),
+        background_edits=result.get('background_edits'),
+        simulation_input=native['simulation_input'], native_export=native_export_view(native), rendered_videos={},
         pdm_probe_result_path=result.get('pdm_probe_result_path'))
 
 

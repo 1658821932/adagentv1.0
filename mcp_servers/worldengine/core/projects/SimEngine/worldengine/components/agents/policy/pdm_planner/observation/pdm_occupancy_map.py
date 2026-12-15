@@ -205,8 +205,16 @@ class PDMDrivableMap(PDMOccupancyMap):
         flattened_points = points.reshape(-1, 2)
 
         output = np.zeros((len(self._geometries), len(flattened_points)), dtype=bool)
-        for i, polygon in enumerate(self._geometries):
-            output[i] = shapely.vectorized.contains(polygon, flattened_points[:, 0], flattened_points[:, 1])
+        if len(flattened_points) > 0:
+            xs = flattened_points[:, 0]
+            ys = flattened_points[:, 1]
+            x_min, x_max = float(xs.min()), float(xs.max())
+            y_min, y_max = float(ys.min()), float(ys.max())
+            for i, polygon in enumerate(self._geometries):
+                p_minx, p_miny, p_maxx, p_maxy = polygon.bounds
+                if p_maxx < x_min or p_minx > x_max or p_maxy < y_min or p_miny > y_max:
+                    continue
+                output[i] = shapely.vectorized.contains(polygon, xs, ys)
 
         output_shape = (len(self._geometries),) + input_shape
         return output.reshape(output_shape)

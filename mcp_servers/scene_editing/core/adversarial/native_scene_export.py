@@ -217,6 +217,34 @@ def export(source_ref,frozen_scene,output,*,expert_trajectory=None,attack_result
         from reconstruction_calibration import load_reconstruction_calibration
         reconstruction=load_reconstruction_calibration(source,frames,asset_id=asset_id)
         scene,checks=build(frames,cameras,source_ref['scene_id'],asset_id,expert=expert,reconstruction=reconstruction)
+        import sys as _sys
+        _repo_root = str(Path(__file__).resolve().parents[4])
+        if _repo_root not in _sys.path:
+            _sys.path.insert(0, _repo_root)
+        from common.background_edits import read_background_edits_manifest
+        from common.editable_tracks import ckpt_rigid_vehicle_tokens
+        bg_manifest = read_background_edits_manifest(frozen)
+        if bg_manifest:
+            removed_tracks = sorted({str(t) for t in (bg_manifest.get('removed_tracks') or []) if t})
+            delayed_tracks = sorted({str(t) for t in (bg_manifest.get('delayed_tracks') or []) if t})
+            ckpt_tokens = ckpt_rigid_vehicle_tokens(source)
+            if ckpt_tokens is not None:
+                invalid_removed = [t for t in removed_tracks if t not in ckpt_tokens]
+                if invalid_removed:
+                    raise ValueError(f'Cannot remove non-ckpt background track(s) without visual desync: {invalid_removed}')
+            still_present = [t for t in removed_tracks if t in scene['object_track']]
+            if still_present:
+                raise ValueError(f'Removed track(s) still present in exported object_track: {still_present}')
+            scene['metadata']['removed_tracks'] = removed_tracks
+            scene['metadata']['delayed_tracks'] = delayed_tracks
+            scene['metadata']['native_export']['removed_tracks'] = removed_tracks
+            scene['metadata']['native_export']['delayed_tracks'] = delayed_tracks
+            scene['metadata']['native_export']['background_edits'] = bg_manifest.get('edits') or []
+            checks['background_edits'] = dict(
+                removed_tracks=removed_tracks,
+                delayed_tracks=delayed_tracks,
+                edit_count=len(bg_manifest.get('edits') or []),
+            )
         history=frozen/'ego-history.json'
         if history.is_file():
             data=json.loads(history.read_text());poses=np.asarray(data['original_navigation_ego2global'],float)

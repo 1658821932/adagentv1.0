@@ -69,7 +69,19 @@ def review(run_dir, output):
     from ego_history import verify
     verify(source)
     original = json.loads((source / 'metadata/frames.json').read_text())
-    frozen = json.loads((Path(result['frozen_scene_path']) / 'metadata/frames.json').read_text())
+    frozen_dir = Path(result['frozen_scene_path'])
+    frozen = json.loads((frozen_dir / 'metadata/frames.json').read_text())
+    import sys as _sys
+    _repo_root = str(Path(__file__).resolve().parents[4])
+    if _repo_root not in _sys.path:
+        _sys.path.insert(0, _repo_root)
+    from common.background_edits import read_background_edits_manifest
+    from common.editable_tracks import ckpt_rigid_vehicle_tokens
+    from ego_history import source_scene as _resolve_source_scene
+    bg_manifest = read_background_edits_manifest(frozen_dir) or read_background_edits_manifest(source)
+    bg_removed = {str(t) for t in ((bg_manifest or {}).get('removed_tracks') or []) if t}
+    bg_delayed = {str(t) for t in ((bg_manifest or {}).get('delayed_tracks') or []) if t}
+    bg_modified = bg_removed | bg_delayed
     times, ego, ego_yaw = ego_path_from_frames(original)
     trajectory = Path(result['trajectory_path'])
     candidate_dir = trajectory.parent
@@ -92,17 +104,35 @@ def review(run_dir, output):
     recovered_xy = np.array([[actor['x'], actor['y']] for actor in recovered])
     recovered_yaw = np.array([actor['yaw'] for actor in recovered])
     road = load_official_drivable(source / 'metadata/map_drivable_official.json')
-    recomputed = screen_attack(times, ego, ego_yaw, observed_objects_from_frames(original),
+    # When verified background edits (3DGS rigid_object remove/delay) were applied, check target
+    # against the frozen scene's non-target background actors (not the pre-edit deleted/delayed blocker).
+    target_id = result['target']['track_id']
+    check_actors = (
+        [[actor for actor in frame if actor['track'] != target_id] for frame in frozen_actors]
+        if bg_modified
+        else observed_objects_from_frames(original)
+    )
+    recomputed = screen_attack(times, ego, ego_yaw, check_actors,
         result['target'], seed_xy, seed_yaw, dense_times, dense_xy, dense_yaw, road, run_input['constraints'])
-    replay = screen_attack(times, ego, ego_yaw, observed_objects_from_frames(original),
+    replay = screen_attack(times, ego, ego_yaw, check_actors,
         result['target'], seed_xy, seed_yaw, dense_times, sample_xy(times, xy, dense_times),
         np.interp(dense_times, times, np.unwrap(yaw)), road, run_input['constraints'], motion_times=times, motion_xy=xy)
-    target_id = result['target']['track_id']
     others_preserved = True
+    if bg_modified:
+        orig_root = _resolve_source_scene(source)
+        ckpt_tokens = ckpt_rigid_vehicle_tokens(orig_root)
+        if ckpt_tokens is not None and not bg_modified.issubset(ckpt_tokens):
+            others_preserved = False
+        if target_id in bg_modified:
+            others_preserved = False
     for original_frame, frozen_frame in zip(original, frozen):
         before, after = original_frame['anns'], frozen_frame['anns']
+        for removed_tok in bg_removed:
+            if removed_tok in [str(v) for v in after['track_tokens']]:
+                others_preserved = False
         for index, track in enumerate(before['track_tokens']):
-            if str(track) == target_id:
+            tstr = str(track)
+            if tstr == target_id or tstr in bg_modified:
                 continue
             matches = [i for i, value in enumerate(after['track_tokens']) if value == track]
             if len(matches) != 1 or any(before[key][index] != after[key][matches[0]] for key in before):

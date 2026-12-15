@@ -62,6 +62,7 @@ class MTGSRenderEngine(BaseRenderer):
         self.bg_color = self._init_background_color(background_color)
         self.asset_manager = MTGSAssetManager(get_global_config().asset_folder_path, self.device)
         self.sensor_caches = None
+        self.hidden_asset_tokens = set()
 
     def _init_background_color(self, background_color):
         if isinstance(background_color, str):
@@ -120,6 +121,16 @@ class MTGSRenderEngine(BaseRenderer):
             self.set_asset(self.asset_manager.background_asset)
             self.digitaltwin_agent2states = self.calibrate_agent_state()
             self.sensor_caches = None
+        else:
+            # Always force Gaussian re-collection when reusing a cached scene asset across scenarios/branches.
+            self.timestamp = None
+
+        meta = current_scene.get(SD.METADATA, {}) if isinstance(current_scene, dict) else {}
+        removed = list(meta.get('removed_tracks') or [])
+        native_meta = meta.get('native_export')
+        if isinstance(native_meta, dict):
+            removed.extend(native_meta.get('removed_tracks') or [])
+        self.hidden_asset_tokens = {str(tok) for tok in removed if tok}
 
     def calibrate_agent_state(self):
         """Get the agent states in the reconstruction."""
@@ -258,7 +269,10 @@ class MTGSRenderEngine(BaseRenderer):
             "opacities": [],
         }
 
+        hidden = getattr(self, "hidden_asset_tokens", None) or ()
         for asset_token in self.node_types.keys():
+            if asset_token in hidden:
+                continue
             gaussian_model = self.gaussian_models[self.submodel_names[asset_token]]
             if asset_token in agent_states.keys():
                 quat, trans = self.get_agent_pose(asset_token, agent_states[asset_token])
@@ -280,7 +294,10 @@ class MTGSRenderEngine(BaseRenderer):
 
     def update_gaussian_rgbs(self, camera_to_worlds):
         rgb_list = []
+        hidden = getattr(self, "hidden_asset_tokens", None) or ()
         for asset_token in self.node_types.keys():
+            if asset_token in hidden:
+                continue
             gaussian_model = self.gaussian_models[self.submodel_names[asset_token]]
             rgbs = []
             for i in range(camera_to_worlds.shape[0]):

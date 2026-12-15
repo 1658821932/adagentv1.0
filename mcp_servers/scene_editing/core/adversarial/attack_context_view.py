@@ -41,6 +41,8 @@ def feedback_view(value):
                 'overlay_path','result_path','path','focus_time_s','guidance','recovery_hint','reason',
                 'options','remaining_hypotheses','ranked','scope','code','operation','track_id','option_id',
                 'initial_state','measurements','repeated','next_action',
+                'previous_valid_initial_state','initial_state_has_road_height',
+                'first_supported_initial_state','road_height_guidance','spawn_auto_snapped',
                 'min_body_clearance_m','peak_planar_acceleration_mps2','planar_acceleration_limit_mps2',
                 'acceleration_limit_fraction','reserve_reference_m','feedback_path','connector_route'):
         if key in value:result[key]=deepcopy(value[key])
@@ -61,7 +63,7 @@ def candidate_details(value):
     result=candidate_card(value)
     for key in ('diagnostic','failure_diagnostics','speed_edit_summary','route_edit_summary',
                 'acceleration_peak','motion_intent','first_contact_time_s','event_min_clearance_m',
-                'task_failed_checks','failure_measurements','construction_goal_input'):
+                'first_other_contact','task_failed_checks','failure_measurements','construction_goal_input'):
         if value.get(key) is not None:result[key]=deepcopy(value[key])
     for key in ('motion_violations','road_violations','road_surface_failures','other_contacts'):
         rows=value.get(key)

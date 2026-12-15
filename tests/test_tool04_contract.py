@@ -152,10 +152,16 @@ class Tool04ContractTests(unittest.TestCase):
                 )[0], [],
             )
 
-            # Recheck the final correction before handing any coordinates to Tool 05.
-            for final_reply, expected in [
-                ({"attack_plans": starts}, "needs_information"),
-                ({"attack_plans": ready_reply["adapted_plan"]["attack_plans"]}, "ready"),
+            # Recheck the final correction: all-invalid stays needs_information; partial-valid prunes bad anchors & stays ready.
+            all_bad = [
+                {"start_xy": [36.0, 0.0], "rationale": "bad1"},
+                {"start_xy": [42.0, 1.75], "rationale": "bad2"},
+                {"start_xy": [48.0, 0.0], "rationale": "bad3"},
+            ]
+            for final_reply, expected, expected_plan_len, expected_pruned in [
+                ({"attack_plans": all_bad}, "needs_information", None, None),
+                ({"attack_plans": starts}, "ready", 1, 2),
+                ({"attack_plans": ready_reply["adapted_plan"]["attack_plans"]}, "ready", 3, None),
             ]:
                 with mock.patch.object(tool04_real, "_render_retrieved_bev", return_value=rendered), \
                      mock.patch.object(tool04_real, "_render_self_check_overlay", return_value=ret_bev), \
@@ -174,6 +180,11 @@ class Tool04ContractTests(unittest.TestCase):
                 self.assertEqual(res["result"]["suitability"], expected)
                 self.assertEqual(client.chat.call_count, 3)
                 self.assertEqual(res["result"]["attack_input"] is not None, expected == "ready")
+                if expected_plan_len is not None:
+                    self.assertEqual(len(res["result"]["adapted_plan"]["attack_plans"]), expected_plan_len)
+                if expected_pruned is not None:
+                    self.assertEqual(res["result"]["adapted_plan"]["attack_plans"][0]["start_xy"], [48.0, 3.5])
+                    self.assertEqual(res["result"]["evidence"]["pruned_invalid_anchor_count"], expected_pruned)
                 repair_prompt = client.chat.call_args_list[1].args[0][1]["content"][0]["text"]
                 self.assertIn("S3=[48.0, 3.5]", repair_prompt.split("以下点位几何已合格")[1])
 

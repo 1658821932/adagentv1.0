@@ -134,3 +134,58 @@ def test_missing_native_training_trajectory_is_not_fabricated(rollout):
     with path.open("wb") as f:pickle.dump(rows,f)
     with pytest.raises(KeyError):package(root,vocab,out)
     assert not out.exists()
+
+
+def test_mixed_batch_allows_skipped_rewards_on_non_failure_scene(rollout):
+    root, vocab, out = rollout
+    with (root / "meta_datas/scene.pkl").open("rb") as f:
+        fail_rows = pickle.load(f)
+    pass_rows = []
+    for row in fail_rows:
+        cloned = json.loads(json.dumps({
+            k: (v.tolist() if hasattr(v, "tolist") else v)
+            for k, v in row.items()
+            if k not in ("anns", "cams")
+        }))
+        cloned["token"] = "pass-" + row["token"]
+        cloned["log_name"] = "log-clip-passer"
+        cloned["anns"] = dict(row["anns"])
+        cloned["cams"] = dict(row["cams"])
+        pass_rows.append(cloned)
+    with (root / "meta_datas/scene.pkl").open("wb") as f:
+        pickle.dump(fail_rows + pass_rows, f)
+    (root / "all_scenes_pdm_averages_NR.csv").write_text(
+        "token,score\nlog-clip-anchor,0.0\nlog-clip-passer,0.85\n",
+        encoding="utf-8",
+    )
+    # Note: no log-clip-passer_step_*_scores.pkl files exist because dense reward skipped non-failure scene.
+    result = package(root, vocab, out)
+    assert result["rlft_data_report"]["status"] == "ready"
+    assert result["rlft_data_report"]["eligible_scene_count"] == 1
+    manifest = verify_manifest(result["rlft_training_data"])
+    assert manifest["eligible_scene_anchors"] == ["anchor"]
+    assert manifest["reward_frame_count"] == 9
+    passer_samples = [s for s in manifest["samples"] if s["scene"] == "log-clip-passer"]
+    assert len(passer_samples) == 12
+    assert all("reward_file" not in s for s in passer_samples)
+
+
+def test_custom_max_pdm_score_exports_freeze_band(rollout, monkeypatch):
+    root, vocab, out = rollout
+    (root / "all_scenes_pdm_averages_NR.csv").write_text("token,score\nlog-clip-anchor,0.68\n", encoding="utf-8")
+    # Default 0.5 rejects 0.68
+    monkeypatch.delenv("ADAGENT_PDM_FAILURE_THRESHOLD", raising=False)
+    res_default = package(root, vocab, out.with_name("pkg_05"))
+    assert res_default["rlft_data_report"]["status"] == "no_eligible_scenes"
+    assert res_default["rlft_training_data"] is None
+    # Explicit max_pdm_score=0.75 accepts 0.68
+    res_075 = package(root, vocab, out.with_name("pkg_075"), max_pdm_score=0.75)
+    assert res_075["rlft_data_report"]["status"] == "ready"
+    manifest = verify_manifest(res_075["rlft_training_data"])
+    assert manifest["max_pdm_score"] == 0.75
+    assert manifest["eligible_scene_anchors"] == ["anchor"]
+    # Env var ADAGENT_PDM_FAILURE_THRESHOLD=0.75 also accepted when kwarg omitted
+    monkeypatch.setenv("ADAGENT_PDM_FAILURE_THRESHOLD", "0.75")
+    res_env = package(root, vocab, out.with_name("pkg_env"))
+    assert res_env["rlft_data_report"]["status"] == "ready"
+

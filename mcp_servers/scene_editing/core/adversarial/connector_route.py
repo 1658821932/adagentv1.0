@@ -300,17 +300,29 @@ def lane_centerline_seed(scene, frames, x_m, y_m, yaw_rad, speed_mps, times, max
     s_cursor = 0.0
     cur_t = 0.0
     dt_sub = 0.025
+    max_lat_steer = float(np.arctan(4.5 * wb / max(float(speed_mps) ** 2, 1.0)))
+    init_cap = min(max_steer, max_lat_steer)
     for k in range(1, len(t_arr)):
         target_t = float(t_rel[k])
         n_steps = max(1, int(np.ceil((target_t - cur_t) / dt_sub)))
         h = (target_t - cur_t) / n_steps
+        fixed_delta = None
+        if k == 1:
+            goal_pt0 = _point_at_arc(s_cursor + lookahead)
+            dx0, dy0 = float(goal_pt0[0] - rx), float(goal_pt0[1] - ry)
+            dist0 = max(float(np.hypot(dx0, dy0)), 1e-3)
+            alpha0 = float(np.arctan2(np.sin(np.arctan2(dy0, dx0) - yaw), np.cos(np.arctan2(dy0, dx0) - yaw)))
+            fixed_delta = float(np.clip(np.arctan2(2.0 * wb * np.sin(alpha0), dist0), -init_cap, init_cap))
         for _ in range(n_steps):
             s_cursor += float(speed_mps) * h
-            goal_pt = _point_at_arc(s_cursor + lookahead)
-            dx, dy = float(goal_pt[0] - rx), float(goal_pt[1] - ry)
-            dist = max(float(np.hypot(dx, dy)), 1e-3)
-            alpha = float(np.arctan2(np.sin(np.arctan2(dy, dx) - yaw), np.cos(np.arctan2(dy, dx) - yaw)))
-            delta = float(np.clip(np.arctan2(2.0 * wb * np.sin(alpha), dist), -max_steer, max_steer))
+            if fixed_delta is not None:
+                delta = fixed_delta
+            else:
+                goal_pt = _point_at_arc(s_cursor + lookahead)
+                dx, dy = float(goal_pt[0] - rx), float(goal_pt[1] - ry)
+                dist = max(float(np.hypot(dx, dy)), 1e-3)
+                alpha = float(np.arctan2(np.sin(np.arctan2(dy, dx) - yaw), np.cos(np.arctan2(dy, dx) - yaw)))
+                delta = float(np.clip(np.arctan2(2.0 * wb * np.sin(alpha), dist), -max_steer, max_steer))
             rx += float(speed_mps) * np.cos(yaw) * h
             ry += float(speed_mps) * np.sin(yaw) * h
             yaw += (float(speed_mps) / wb) * np.tan(delta) * h
@@ -320,3 +332,156 @@ def lane_centerline_seed(scene, frames, x_m, y_m, yaw_rad, speed_mps, times, max
 
     seed_yaw = np.unwrap(seed_yaw)
     return seed_xy, seed_yaw, seed_xy[0].copy(), float(seed_yaw[0])
+
+
+def offset_polyline(pts, left_offset_m):
+    """Shift a 2D polyline laterally along its unit left normal."""
+    arr = np.asarray(pts, dtype=float)
+    if len(arr) < 2 or abs(float(left_offset_m)) <= 1e-9:
+        return arr.copy()
+    tangents = np.zeros_like(arr)
+    tangents[:-1] = arr[1:] - arr[:-1]
+    tangents[-1] = arr[-1] - arr[-2]
+    if len(arr) > 2:
+        tangents[1:-1] = arr[2:] - arr[:-2]
+    norms = np.maximum(np.linalg.norm(tangents, axis=1, keepdims=True), 1e-9)
+    unit = tangents / norms
+    left_n = np.column_stack([-unit[:, 1], unit[:, 0]])
+    return arr + float(left_offset_m) * left_n
+
+
+def downstream_lane_chains(
+    scene,
+    frames,
+    x_m,
+    y_m,
+    yaw_rad,
+    *,
+    needed_m=85.0,
+    max_snap_m=12.0,
+    max_angle_rad=1.40,
+    max_chains=5,
+):
+    """Return up to `max_chains` scene-local downstream lane centerline chains from `(x_m, y_m, yaw_rad)`."""
+    path = Path(scene) / 'metadata/map_features.json'
+    if not path.is_file():
+        return []
+    try:
+        features = json.loads(path.read_text())
+    except Exception:
+        return []
+    yaw0 = first_frame_yaw(frames)
+    c, s = np.cos(yaw0), np.sin(yaw0)
+    rotation = np.array([[c, -s], [s, c]])
+
+    lanes = {}
+    for token, feat in features.items():
+        if 'LANE' not in str(feat.get('type', '')).upper():
+            continue
+        pl = feat.get('polyline')
+        if not pl or len(pl) < 2:
+            continue
+        pts = np.asarray(pl, dtype=float)
+        if pts.ndim != 2 or pts.shape[1] != 2 or not np.isfinite(pts).all():
+            continue
+        local_pts = pts @ rotation
+        keep = np.r_[True, np.linalg.norm(np.diff(local_pts, axis=0), axis=1) > 1e-4]
+        local_pts = local_pts[keep]
+        if len(local_pts) >= 2:
+            is_street = str(feat.get('type', '')).upper() == 'LANE_SURFACE_STREET'
+            lanes[str(token)] = (local_pts, [str(x) for x in (feat.get('exit_lanes') or [])], is_street)
+    if not lanes:
+        return []
+
+    target_pt = np.array([float(x_m), float(y_m)], dtype=float)
+    fwd = np.array([float(np.cos(yaw_rad)), float(np.sin(yaw_rad))], dtype=float)
+    starts = []
+    for token, (pts, _, is_street) in lanes.items():
+        seg = np.diff(pts, axis=0)
+        seg_len2 = np.sum(seg * seg, axis=1)
+        best_tok = None
+        for i in range(len(seg)):
+            if seg_len2[i] <= 1e-8:
+                continue
+            t = float(np.clip(np.dot(target_pt - pts[i], seg[i]) / seg_len2[i], 0.0, 1.0))
+            proj = pts[i] + t * seg[i]
+            rel = proj - target_pt
+            dist = float(np.linalg.norm(rel))
+            if dist > max_snap_m:
+                continue
+            # Avoid snapping behind the vehicle unless very close laterally.
+            if float(np.dot(rel, fwd)) < -6.0:
+                continue
+            seg_yaw = float(np.arctan2(seg[i, 1], seg[i, 0]))
+            ang = abs(float(np.arctan2(np.sin(seg_yaw - yaw_rad), np.cos(seg_yaw - yaw_rad))))
+            if ang > max_angle_rad:
+                continue
+            score = dist + 4.5 * ang + (0.0 if is_street else 0.5)
+            if best_tok is None or score < best_tok[0]:
+                best_tok = (score, token, i, proj, seg_yaw)
+        if best_tok is not None:
+            starts.append(best_tok)
+    starts.sort(key=lambda item: item[0])
+
+    def _arc_len(arr_list):
+        if len(arr_list) < 2:
+            return 0.0
+        a = np.asarray(arr_list, dtype=float)
+        return float(np.sum(np.linalg.norm(np.diff(a, axis=0), axis=1)))
+
+    chains = []
+    seen_heads = set()
+    for base_score, start_tok, seg_idx, start_proj, start_yaw in starts[: max(max_chains * 2, 6)]:
+        pts, exits, _ = lanes[start_tok]
+        init_chain = [start_proj]
+        for p in pts[seg_idx + 1:]:
+            if np.linalg.norm(p - init_chain[-1]) > 1e-4:
+                init_chain.append(p)
+        # Expand up to 2 outgoing branches per start lane using greedy smooth chaining.
+        stack = [(init_chain, list(exits), {start_tok}, base_score, (start_tok,))]
+        emitted_for_start = 0
+        while stack and emitted_for_start < 2:
+            cur_chain, cur_exits, visited, sc, sig = stack.pop(0)
+            while _arc_len(cur_chain) < needed_m and cur_exits:
+                last_dir = cur_chain[-1] - cur_chain[-2] if len(cur_chain) >= 2 else np.array([np.cos(start_yaw), np.sin(start_yaw)])
+                last_yaw = float(np.arctan2(last_dir[1], last_dir[0]))
+                next_opts = []
+                for cand_tok in cur_exits:
+                    if cand_tok in visited or cand_tok not in lanes:
+                        continue
+                    npts, nexits, _ = lanes[cand_tok]
+                    gap = float(np.linalg.norm(npts[0] - cur_chain[-1]))
+                    if gap > 5.0:
+                        continue
+                    ndir = npts[1] - npts[0]
+                    nyaw = float(np.arctan2(ndir[1], ndir[0]))
+                    ang = abs(float(np.arctan2(np.sin(nyaw - last_yaw), np.cos(nyaw - last_yaw))))
+                    if ang > 1.35:
+                        continue
+                    next_opts.append((ang + 0.2 * gap, cand_tok, npts, nexits))
+                if not next_opts:
+                    break
+                next_opts.sort(key=lambda item: item[0])
+                # Queue second branch once if intersection splits cleanly.
+                if len(next_opts) > 1 and len(stack) < 2 and emitted_for_start == 0:
+                    b_sc, b_tok, b_pts, b_exits = next_opts[1]
+                    b_chain = list(cur_chain)
+                    for p in b_pts:
+                        if np.linalg.norm(p - b_chain[-1]) > 1e-4:
+                            b_chain.append(p)
+                    stack.append((b_chain, list(b_exits), visited | {b_tok}, sc + 0.5 + b_sc, sig + (b_tok,)))
+                _, n_tok, n_pts, n_exits = next_opts[0]
+                visited.add(n_tok)
+                sig = sig + (n_tok,)
+                for p in n_pts:
+                    if np.linalg.norm(p - cur_chain[-1]) > 1e-4:
+                        cur_chain.append(p)
+                cur_exits = n_exits
+            if len(cur_chain) >= 2 and _arc_len(cur_chain) >= 4.0 and sig not in seen_heads:
+                seen_heads.add(sig)
+                chains.append((sc, -min(needed_m, _arc_len(cur_chain)), np.asarray(cur_chain, dtype=float)))
+                emitted_for_start += 1
+        if len(chains) >= max_chains * 2:
+            break
+    chains.sort(key=lambda item: (item[0] + 0.03 * item[1]))
+    return [arr for _, _, arr in chains[:max_chains]]

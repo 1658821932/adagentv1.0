@@ -217,6 +217,9 @@ def _finish(
     timings: dict[str, float],
     total_start: float,
     scene_ref: dict[str, Any] | None = None,
+    alternatives: list[dict[str, Any]] | None = None,
+    catalog_summary: dict[str, Any] | None = None,
+    retrieval_meta: dict[str, Any] | None = None,
 ) -> VideoSearchResult:
     timings["total_seconds"] = round(time.perf_counter() - total_start, 3)
     result = VideoSearchResult(
@@ -229,6 +232,9 @@ def _finish(
         source_file=hit.get("source_file"),
         source_segment={key: float(hit[key]) for key in ("start_time", "end_time") if key in hit},
         scene_ref=scene_ref,
+        alternatives=list(alternatives or []),
+        catalog_summary=catalog_summary,
+        retrieval_meta=retrieval_meta,
     )
     _write_json(current_run("sentry_video_search").output / RESULT_LOG, {"status": "success", **result.to_dict()})
     return result
@@ -296,10 +302,17 @@ def search_local(
     config: SearchConfig | None = None,
     *,
     bind_source: Callable[[str], dict[str, Any]] | None = None,
+    bind_alternative: Callable[[str, int], dict[str, Any]] | None = None,
     source_filter: Callable[[str], bool] | None = None,
+    hit_scorer: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
+    scene_summary_fn: Callable[[str], dict[str, Any] | None] | None = None,
     extra_search_results: int = 0,
+    search_n_results: int | None = None,
+    top_k: int = 1,
+    use_rerank: bool = True,
+    retrieval_meta: dict[str, Any] | None = None,
 ) -> VideoSearchResult:
-    """Search the local index, optionally filtering and binding source videos."""
+    """Search the local index, optionally filtering, scoring, and binding source videos."""
     requirement = requirement.strip()
     if not requirement:
         raise ValueError("requirement must not be empty")
@@ -314,12 +327,17 @@ def search_local(
 
     try:
         stage_start = time.perf_counter()
-        index_config = replace(config, search_results=config.search_results + extra_search_results)
+        n_res = search_n_results if search_n_results is not None else (config.search_results + extra_search_results)
+        index_config = replace(config, search_results=n_res)
         hits = _search_index(requirement, index_config, timings=timings)
         if source_filter is not None:
-            hits = [
-                hit for hit in hits if source_filter(hit["source_file"])
-            ][:config.search_results]
+            hits = [hit for hit in hits if source_filter(hit["source_file"])]
+            if hit_scorer is None:
+                hits = hits[: max(config.search_results, top_k)]
+        if hit_scorer is not None:
+            hits = hit_scorer(hits)[: max(config.search_results, top_k)]
+        elif source_filter is None:
+            hits = hits[: max(config.search_results, top_k)]
         timings["local_search_seconds"] = round(time.perf_counter() - stage_start, 3)
         _write_json(
             run_dir / "local_search.json",
@@ -330,7 +348,7 @@ def search_local(
         )
 
         if not hits:
-            if source_filter is not None:
+            if source_filter is not None or hit_scorer is not None:
                 raise RuntimeError("No eligible local matches after excluding used or rejected scenes")
             raise RuntimeError("Local index is empty or contains no matching video")
 
@@ -341,50 +359,130 @@ def search_local(
                 f"threshold {config.match_threshold:.3f}"
             )
 
-        from .reranker import rerank_hits
+        if use_rerank:
+            from .reranker import rerank_hits
 
-        stage_start = time.perf_counter()
-        best, rerank_details = rerank_hits(requirement, hits, run_dir=run_dir)
-        timings["rerank_seconds"] = round(time.perf_counter() - stage_start, 3)
-        timings.update(rerank_details.get("timings") or {})
+            stage_start = time.perf_counter()
+            best, rerank_details = rerank_hits(requirement, hits, run_dir=run_dir, max_candidates=max(4, int(top_k)))
+            timings["rerank_seconds"] = round(time.perf_counter() - stage_start, 3)
+            timings.update(rerank_details.get("timings") or {})
+            mode_label = "local_hit_reranked"
+        else:
+            candidates = [{**h, "candidate_index": i} for i, h in enumerate(hits[: max(top_k, 5)])]
+            ranked = [
+                {"candidate_index": i, "relevance_score": float(c["similarity_score"])}
+                for i, c in enumerate(candidates)
+            ]
+            rerank_details = {
+                "model": "hybrid_catalog_embedding",
+                "candidate_count": len(candidates),
+                "candidates": candidates,
+                "ranked_results": ranked,
+            }
+            best = dict(candidates[0])
+            mode_label = "local_hit_hybrid"
 
         scene_ref = None
+        alternatives: list[dict[str, Any]] = []
+        primary_summary: dict[str, Any] | None = None
         if bind_source is not None:
             stage_start = time.perf_counter()
             candidates = {item["candidate_index"]: item for item in rerank_details["candidates"]}
             ranked = sorted(rerank_details["ranked_results"], key=lambda item: item["relevance_score"], reverse=True)
+            if len(ranked) < max(1, int(top_k)):
+                seen_sources = {item.get("source_file") for item in candidates.values()}
+                next_idx = max(candidates.keys(), default=-1) + 1
+                min_score = float(ranked[-1]["relevance_score"]) if ranked else 0.5
+                tail_offset = 0
+                for tail_hit in hits:
+                    if len(ranked) >= max(1, int(top_k)):
+                        break
+                    src = tail_hit.get("source_file")
+                    if src in seen_sources:
+                        continue
+                    seen_sources.add(src)
+                    tail_offset += 1
+                    candidates[next_idx] = {**tail_hit, "candidate_index": next_idx}
+                    ranked.append({"candidate_index": next_idx, "relevance_score": max(0.0, min_score - 1e-4 * tail_offset)})
+                    next_idx += 1
             rejected = []
-            for index, match in enumerate(ranked):
+            bound_matches: list[dict[str, Any]] = []
+            bound_refs: list[dict[str, Any]] = []
+            seen_tokens: set[str] = set()
+            for match in ranked:
                 candidate = candidates[match["candidate_index"]]
                 source = candidate["source_file"]
                 try:
-                    scene_ref = bind_source(source)
+                    if not bound_matches:
+                        cand_ref = bind_source(source)
+                    else:
+                        if len(bound_matches) >= max(1, int(top_k)):
+                            break
+                        binder = bind_alternative or (lambda src, _r: bind_source(src))
+                        cand_ref = binder(source, len(bound_matches) + 1)
                 except (FileNotFoundError, ValueError, KeyError, TypeError, AttributeError) as exc:
-                    rejected.append({**match, "source_file": source, "reason": str(exc)})
-                else:
-                    best = {**candidate, "similarity_score": match["relevance_score"]}
-                    rerank_details["ranked_results"] = ranked[index:]
+                    if not bound_matches:
+                        rejected.append({**match, "source_file": source, "reason": str(exc)})
+                    continue
+                tok = str((cand_ref or {}).get("scene_token") or source)
+                if tok in seen_tokens:
+                    continue
+                seen_tokens.add(tok)
+                bound_matches.append(match)
+                bound_refs.append(cand_ref)
+                if len(bound_matches) >= max(1, int(top_k)):
                     break
+
             timings["scene_binding_seconds"] = round(time.perf_counter() - stage_start, 3)
             rerank_details["scene_binding_rejections"] = rejected
-            if scene_ref is None:
+            if not bound_matches:
                 _write_json(run_dir / RERANK_LOG, rerank_details)
                 reason = f"; first rejection: {rejected[0]['reason']}" if rejected else ""
                 raise ValueError(f"No scene binding could be resolved for the {len(ranked)} reranked local matches{reason}")
 
+            winner_match = bound_matches[0]
+            winner_cand = candidates[winner_match["candidate_index"]]
+            best = {**winner_cand, "similarity_score": winner_match["relevance_score"]}
+            scene_ref = bound_refs[0]
+            if scene_summary_fn is not None and isinstance(scene_ref, dict):
+                primary_summary = scene_summary_fn(str(scene_ref.get("scene_token") or ""))
+            rerank_details["ranked_results"] = bound_matches
+
         stage_start = time.perf_counter()
         video_path = _export_reranked_hits(rerank_details, requirement, config, run_dir)
         timings["export_seconds"] = round(time.perf_counter() - stage_start, 3)
+
+        if bind_source is not None and len(rerank_details["ranked_results"]) > 1:
+            candidates = {item["candidate_index"]: item for item in rerank_details["candidates"]}
+            for alt_rank, (match, alt_ref) in enumerate(zip(rerank_details["ranked_results"][1:], bound_refs[1:]), start=2):
+                cand = candidates[match["candidate_index"]]
+                alt_entry: dict[str, Any] = {
+                    "rank": alt_rank,
+                    "video_path": str(match.get("video_path") or video_path),
+                    "match_score": round(float(match["relevance_score"]), 6),
+                    "source_file": str(cand["source_file"]),
+                    "source_segment": {key: float(cand[key]) for key in ("start_time", "end_time") if key in cand},
+                    "scene_ref": alt_ref,
+                }
+                if scene_summary_fn is not None and isinstance(alt_ref, dict):
+                    alt_summary = scene_summary_fn(str(alt_ref.get("scene_token") or ""))
+                    if alt_summary is not None:
+                        alt_entry["catalog_summary"] = alt_summary
+                alternatives.append(alt_entry)
+
         _write_json(run_dir / RERANK_LOG, rerank_details)
         return _finish(
             requirement=requirement,
             run_dir=run_dir,
-            mode="local_hit_reranked",
+            mode=mode_label,
             hit=best,
             video_path=video_path,
             timings=timings,
             total_start=total_start,
             scene_ref=scene_ref,
+            alternatives=alternatives,
+            catalog_summary=primary_summary,
+            retrieval_meta=retrieval_meta,
         )
     except Exception as exc:
         timings["total_seconds"] = round(time.perf_counter() - total_start, 3)

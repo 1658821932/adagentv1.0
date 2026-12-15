@@ -83,3 +83,51 @@ def test_vad_states_convert_world_axes_body_centres_to_scene_rear_axle(tmp_path)
     np.testing.assert_allclose(result['full_precision_states'][-1]['target_body_center_xy_m'],[15.,0.],atol=1e-8)
     assert len(result['keyframes'])<=6
     assert feedback(editor,{})['status']=='unavailable'
+
+
+def test_initial_road_failure_checks_full_footprint_and_auto_snaps_laterally():
+    from attack_scene_evidence import initial_road_failure, snap_initial_pose_to_road, find_road_compatible_asset
+
+    # Drivable corridor y in [-4.0, 4.0]; a 4.6x2.0 vehicle yaw=0 has half-width=1.0.
+    # At y=3.3 its center is inside (+0.7m), yet left corners protrude 0.3m outside!
+    road = OfficialDrivableMap([box(-50, -4.0, 50, 4.0)], {})
+    size = [4.6, 2.0, 1.6]
+    times = np.array([0.0])
+    xy_edge = np.array([[10.0, 3.3]])
+    yaw = np.array([0.0])
+
+    assert initial_road_failure(times, xy_edge, yaw, size, road, 0.1, check_footprint=False) is None
+    rej = initial_road_failure(times, xy_edge, yaw, size, road, 0.1, check_footprint=True)
+    assert rej is not None and rej['code'] == 'initial_footprint_not_contained'
+
+    # Slightly inside (y=2.95) -> corners inside by 0.05m < required 0.10m margin.
+    rej_margin = initial_road_failure(times, np.array([[10.0, 2.95]]), yaw, size, road, 0.1, check_footprint=True)
+    assert rej_margin is not None and rej_margin['code'] == 'initial_road_margin_below_minimum'
+
+    # Auto-snap moves purely laterally (-y) preserving x=10.0 longitudinal timing.
+    snapped = snap_initial_pose_to_road(10.0, 3.3, 0.0, size, road, 0.1, max_shift_m=2.5)
+    assert snapped is not None
+    sx, sy, did_snap = snapped
+    assert did_snap is True
+    assert sx == pytest.approx(10.0, abs=1e-6)
+    assert sy <= 2.9 + 1e-9
+    assert initial_road_failure(times, np.array([[sx, sy]]), yaw, size, road, 0.1, check_footprint=True) is None
+
+    # Already-valid pose returns snapped=False unchanged.
+    already = snap_initial_pose_to_road(10.0, 0.0, 0.0, size, road, 0.1, max_shift_m=2.5)
+    assert already == (10.0, 0.0, False)
+
+    # Respects t=0 obstacle clearance polygons when snapping.
+    blocker = box(7.0, 1.5, 13.0, 3.2)
+    snapped_clear = snap_initial_pose_to_road(10.0, 3.3, 0.0, size, road, 0.1, max_shift_m=3.0, obstacle_polys=[blocker])
+    assert snapped_clear is not None and snapped_clear[1] <= 0.5 + 1e-6
+
+    # Far outside road beyond max_shift_m returns None cleanly.
+    assert snap_initial_pose_to_road(10.0, 9.0, 0.0, size, road, 0.1, max_shift_m=2.5) is None
+
+    # find_road_compatible_asset now actually selects a narrower car that fits full footprint.
+    wide = {'asset_id': 'wide', 'size_m': [4.6, 2.2, 1.6]}
+    narrow = {'asset_id': 'narrow', 'size_m': [4.2, 1.6, 1.5]}
+    chosen = find_road_compatible_asset([wide, narrow], wide, times, np.array([[10.0, 3.05]]), yaw, road, 0.1)
+    assert chosen is not None and chosen['asset_id'] == 'narrow'
+

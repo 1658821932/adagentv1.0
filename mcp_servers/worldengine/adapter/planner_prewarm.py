@@ -55,6 +55,16 @@ def _environment(source):
     return {key:value for key,value in source.items() if key in names or key.startswith(prefixes)}
 
 
+def _normalize_slot(policy):
+    raw = policy.get('prewarm_slot')
+    if raw is None:
+        raw = os.environ.get('ADAGENT_PREWARM_SLOT')
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    return None if text in ('', '0') else text
+
+
 def _layout(policy):
     from .config import ALGENGINE_PYTHON
     root=Path(policy['worldengine_root']).resolve()
@@ -67,9 +77,13 @@ def _layout(policy):
         if policy.get(name):
             path=Path(policy[name]).resolve();metadata=path.stat()
             artifacts.append((str(path),metadata.st_size,metadata.st_mtime_ns))
-    identity=json.dumps([str(root),str(interpreter),str(entry),stat.st_size,stat.st_mtime_ns,
-                         worker_stat.st_size,worker_stat.st_mtime_ns,
-                         artifacts,os.environ.get('CUDA_VISIBLE_DEVICES')],sort_keys=True)
+    slot=_normalize_slot(policy)
+    identity_parts=[str(root),str(interpreter),str(entry),stat.st_size,stat.st_mtime_ns,
+                    worker_stat.st_size,worker_stat.st_mtime_ns,
+                    artifacts,os.environ.get('CUDA_VISIBLE_DEVICES')]
+    if slot is not None:
+        identity_parts.append('slot:' + slot)
+    identity=json.dumps(identity_parts,sort_keys=True)
     key=hashlib.sha256(identity.encode()).hexdigest()[:20]
     parent=Path(tempfile.gettempdir())/('adagent-vad-prewarm-'+str(os.getuid()))
     folder=parent/key
@@ -105,6 +119,9 @@ def start(policy, report_path):
                 result=dict(existing,reused=True)
             else:
                 env=_environment(runtime_env(os.environ))
+                slot=_normalize_slot(policy)
+                if slot is not None:
+                    env['ADAGENT_PREWARM_SLOT']=slot
                 env.update(WORLDENGINE_ROOT=str(root),PYTHONUNBUFFERED='1',
                     PYTHONPATH=os.pathsep.join([str(root/'projects/AlgEngine'),str(root/'projects/SimEngine'),str(PROJECT_ROOT)]),
                     ADAGENT_STARTUP_TIMING_DIR=str(folder/'startup_timing'))
@@ -151,17 +168,27 @@ def _cancel_on_disconnect(connection, finished):
         except OSError:return
 
 
-def _execute(module, base_monitor, entry, command, environment):
+def _keep_model_enabled() -> bool:
+    return (os.environ.get('ADAGENT_VAD_PREWARM_KEEP_MODEL', 'true') or 'true').strip().lower() not in (
+        '0', 'false', 'off', 'no',
+    )
+
+
+def _execute(module, base_monitor, entry, command, environment, model_cache=None):
     parser=argparse.ArgumentParser()
     parser.add_argument('--scene-frames',type=int,required=True)
     args,forwarded=parser.parse_known_args(command)
     if len(forwarded)<3 or Path(forwarded[0]).resolve()!=entry or args.scene_frames<5:
         raise ValueError('Prewarm job must use the configured native planner entry')
     class ConfiguredMonitor(base_monitor):
-        def __init__(self,folder_path,check_interval=1.0,max_history=4,max_frame_per_scene=12,**options):
+        def __init__(self,folder_path,check_interval=0.1,max_history=4,max_frame_per_scene=12,**options):
             super().__init__(folder_path=folder_path,check_interval=check_interval,max_history=max_history,
                 max_frame_per_scene=args.scene_frames,**options)
     module.AsyncFileMonitor=ConfiguredMonitor
+    if model_cache is not None and _keep_model_enabled():
+        module._PREWARMED_MODEL_CACHE = model_cache
+    else:
+        module._PREWARMED_MODEL_CACHE = None
     previous_env=dict(os.environ);previous_argv=sys.argv[:]
     try:
         os.environ.update(_environment(environment))
@@ -169,11 +196,12 @@ def _execute(module, base_monitor, entry, command, environment):
         module._STARTUP=get_timing('planner')
         module._STARTUP.mark('framework_cache_reused')
         sys.argv=[str(entry),*forwarded[1:]]
-        # Native main loads the real per-candidate config/weights and a fresh model.
         with module._STARTUP.span('native_entry_total'):module.main()
     finally:
         sys.argv=previous_argv;os.environ.clear();os.environ.update(previous_env)
-        # Model/cfg locals have left main; free GPU allocations between scenes.
+        # Keep cached model weights hot on GPU when enabled; clear per-job activations.
+        if not _keep_model_enabled() and isinstance(model_cache, dict):
+            model_cache.clear()
         gc.collect()
         torch=sys.modules.get('torch')
         if torch is not None and torch.cuda.is_initialized():torch.cuda.empty_cache()
@@ -187,7 +215,9 @@ def _execute(module, base_monitor, entry, command, environment):
         except ImportError:pass
 
 
-def serve(entry, folder, idle_seconds=900):
+def serve(entry, folder, idle_seconds=None):
+    if idle_seconds is None:
+        idle_seconds = int(os.environ.get('ADAGENT_VAD_PREWARM_IDLE_SECONDS', '3600'))
     folder=Path(folder);entry=Path(entry).resolve();socket_path=folder/'worker.sock'
     # start() publishes ownership first so a concurrent caller can reuse warming.
     for _ in range(100):
@@ -199,8 +229,10 @@ def serve(entry, folder, idle_seconds=900):
         spec=importlib.util.spec_from_file_location('_adagent_prewarm_native_planner',str(entry))
         module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
         base_monitor=module.AsyncFileMonitor
+        model_cache={}
         state.update(status='ready',framework_import_seconds=round(time.perf_counter()-started,3),
-                     ready_at=time.time(),completed_jobs=0)
+                     ready_at=time.time(),completed_jobs=0,
+                     scope='framework_and_resident_gpu_model_reset_per_job' if _keep_model_enabled() else 'framework_imports_only_fresh_model_per_candidate')
         socket_path.unlink(missing_ok=True)
         with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as server:
             server.bind(str(socket_path));os.chmod(str(socket_path),0o600);server.listen(4)
@@ -218,7 +250,7 @@ def serve(entry, folder, idle_seconds=900):
                     finished=threading.Event()
                     threading.Thread(target=_cancel_on_disconnect,args=(connection,finished),daemon=True).start()
                     try:
-                        _execute(module,base_monitor,entry,command['argv'],command.get('environment',{}))
+                        _execute(module,base_monitor,entry,command['argv'],command.get('environment',{}),model_cache=model_cache)
                     except BaseException as error:
                         finished.set()
                         _send(connection,dict(status='failed',error_type=type(error).__name__))

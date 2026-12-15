@@ -70,9 +70,13 @@ class BudgetedArchive:
             state['requests']+=1
             state['active_request']=dict(label=label,started_at=time.time(),timeout=kwargs['total_seconds'])
         started=time.perf_counter()
+        if hasattr(self.archive,'last_lease_wait_seconds'):
+            self.archive.last_lease_wait_seconds=0.0
         try:
             return self.archive.complete(label,*args,**kwargs)
         finally:
+            elapsed=max(0.0,time.perf_counter()-started)
+            lease_wait=max(0.0,float(getattr(self.archive,'last_lease_wait_seconds',0.0) or 0.0))
             with self.locked() as state:
                 state.pop('active_request',None)
-                state['api_seconds']+=time.perf_counter()-started
+                state['api_seconds']+=max(0.0,elapsed-lease_wait)

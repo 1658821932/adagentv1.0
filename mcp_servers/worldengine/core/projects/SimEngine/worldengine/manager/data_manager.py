@@ -32,6 +32,7 @@ class DataManager(BaseManager):
         self.seq_index = []
         self._video_visualizer = None
         self._data_saver = None
+        self._last_saved_signature = None
 
     def _get_current_frame_data(self):
         """
@@ -273,6 +274,7 @@ class DataManager(BaseManager):
         self.episode_data = {}
         self.episode_data_processed = {}
         self.seq_index = []
+        self._last_saved_signature = None
         if self._video_visualizer is None:
             if self.engine.global_config.visualize_video:
                 self._video_visualizer = Video_visualizer()
@@ -294,6 +296,10 @@ class DataManager(BaseManager):
             return
 
         data_infos = list(self.episode_data.values())
+        sig = (data_infos[0].get('token'), data_infos[-1].get('token'), len(data_infos))
+        if getattr(self, '_last_saved_signature', None) == sig:
+            return
+        self._last_saved_signature = sig
         data_infos[0]['sample_prev'] = None
         data_infos[-1]['sample_next'] = None
 

@@ -114,6 +114,27 @@ def clean_related_files(cfg, logger):
                 if os.path.isdir(folder_path):
                     shutil.rmtree(folder_path)
 
+def _reset_model_temporal_state(model):
+    """Reset every mutable per-scene temporal cache on a reused eval model."""
+    inner = model.module if hasattr(model, "module") else model
+    for mod in inner.modules():
+        pfi = getattr(mod, "prev_frame_info", None)
+        if isinstance(pfi, dict):
+            pfi["prev_bev"] = None
+            pfi["scene_token"] = None
+            pfi["prev_pos"] = 0
+            pfi["prev_angle"] = 0
+            if "timestamp" in pfi:
+                pfi["timestamp"] = 0
+        for attr in ("prev_bev", "scene_token", "timestamp", "test_track_instances", "l2g_r_mat", "l2g_t"):
+            if hasattr(mod, attr):
+                setattr(mod, attr, None)
+        tb = getattr(mod, "track_base", None)
+        if tb is not None and hasattr(tb, "max_obj_id"):
+            tb.max_obj_id = 0
+    model.eval()
+
+
 async def run_inference_loop(model, cfg, logger):
     """async run inference loop"""
     MONITORED_FOLDER = cfg.sim.monitored_folder
@@ -125,7 +146,7 @@ async def run_inference_loop(model, cfg, logger):
     with _startup_span('initial_history_wait'):
         file_monitor = AsyncFileMonitor(
             folder_path=MONITORED_FOLDER,
-            check_interval=5,
+            check_interval=0.1,
             max_history=cfg.queue_length,
             max_frame_per_scene=getattr(cfg.sim, 'max_frame_per_scene', 12),
             wait_for_files=True,
@@ -167,7 +188,7 @@ async def run_inference_loop(model, cfg, logger):
             data_loader = build_dataloader(
                 dataset,
                 samples_per_gpu=1,
-                workers_per_gpu=1,
+                workers_per_gpu=0,
                 dist=False,
                 shuffle=False,
                 nonshuffler_sampler=cfg.data.nonshuffler_sampler,
@@ -223,17 +244,25 @@ async def run_inference_loop(model, cfg, logger):
                 update_queue = file_monitor.get_current_queue()
                 current_queue = list(update_queue)
                 while not update_queue:
-                    if retry_count < 300:
+                    if os.path.exists(stop_file_path):
+                        break
+                    if retry_count < 6000:
                         update_queue = file_monitor.get_current_queue()
                         current_queue = list(update_queue)
+                        if update_queue:
+                            break
                         retry_count += 1
-                        time.sleep(1)
+                        time.sleep(0.05)
                     else:
                         logger.info("Retry count exceeded, reinitializing queue")
                         reinit = file_monitor._reinitialize_queue(force_reinitialize=True)
                         current_queue = list(file_monitor.file_history)
                         scene_step = 0
                         break
+                if not update_queue and os.path.exists(stop_file_path):
+                    logger.info(f"Stop signal file detected in sim_test: {stop_file_path}")
+                    logger.info("Exiting inference loop due to stop signal")
+                    break
             else:
                 current_queue = list(file_monitor.file_history)
                 scene_step = 0
@@ -289,31 +318,49 @@ def main():
     if args.seed is not None:
         set_random_seed(args.seed, deterministic=args.deterministic)
 
-    # build the model and load checkpoint
+    # build or reuse prewarmed resident eval model
     cfg.model.train_cfg = None
     if hasattr(cfg.model, 'img_backbone'):
         # let SyncBatchNorm switch into BatchNorm
         cfg.model.img_backbone.norm_cfg = dict(type='BN', requires_grad=True)
-    with _startup_span('model_build'):
-        model = build_model(cfg.model, test_cfg=cfg.get('test_cfg'))
 
-    fp16_cfg = cfg.get('fp16', None)
-    if fp16_cfg is not None:
-        with _startup_span('fp16_setup'):
-            wrap_fp16_model(model)
+    model_cache = globals().get('_PREWARMED_MODEL_CACHE')
+    cache_key = (
+        os.path.abspath(args.config),
+        os.path.abspath(args.checkpoint),
+        bool(args.fuse_conv_bn),
+        int(cfg.get('queue_length', 4)),
+    )
+    if isinstance(model_cache, dict) and cache_key in model_cache:
+        model = model_cache[cache_key]
+        _reset_model_temporal_state(model)
+        if _STARTUP is not None:
+            _STARTUP.mark('model_cache_reused')
+            _STARTUP.mark('model_ready')
+    else:
+        with _startup_span('model_build'):
+            model = build_model(cfg.model, test_cfg=cfg.get('test_cfg'))
 
-    with _startup_span('checkpoint_load_cpu'):
-        load_checkpoint(model, args.checkpoint, map_location='cpu')
-    if args.fuse_conv_bn:
-        model = fuse_conv_bn(model)
+        fp16_cfg = cfg.get('fp16', None)
+        if fp16_cfg is not None:
+            with _startup_span('fp16_setup'):
+                wrap_fp16_model(model)
 
-    with _startup_span('cuda_model_setup'):
-        model = MMDataParallel(
-            model.cuda(),
-            device_ids=[0])  # single gpu mode
-        model.eval()
-    if _STARTUP is not None:
-        _STARTUP.mark('model_ready')
+        with _startup_span('checkpoint_load_cpu'):
+            load_checkpoint(model, args.checkpoint, map_location='cpu')
+        if args.fuse_conv_bn:
+            model = fuse_conv_bn(model)
+
+        with _startup_span('cuda_model_setup'):
+            model = MMDataParallel(
+                model.cuda(),
+                device_ids=[0])  # single gpu mode
+            model.eval()
+        if isinstance(model_cache, dict):
+            model_cache.clear()
+            model_cache[cache_key] = model
+        if _STARTUP is not None:
+            _STARTUP.mark('model_ready')
 
     # After the model is ready, run the asynchronous inference loop
     try:
@@ -322,6 +369,8 @@ def main():
         logger.info("Inference stopped by user")
     except Exception as e:
         raise e
+    finally:
+        _reset_model_temporal_state(model)
 
 def model_inference(model, data_loader):
     for _, data in enumerate(data_loader):

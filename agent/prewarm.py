@@ -24,6 +24,7 @@ VIDEO_RETRIEVER_PYTHON = PROJECT_ROOT / "environments/video_retriever/.venv/bin/
 _lock = threading.Lock()
 _proc: "subprocess.Popen | None" = None
 _started = False
+_started_we_slots: set[int] = set()
 
 
 def _spawn() -> None:
@@ -52,15 +53,64 @@ def _spawn() -> None:
             _proc = None
 
 
-def start() -> None:
-    """幂等点火，立即返回。"""
+def _spawn_planner(slot: int = 0) -> None:
+    """Best-effort async framework prewarm for the WorldEngine VADv2 planner."""
+    try:
+        from mcp_servers.worldengine.adapter import planner_prewarm
+        from mcp_servers.worldengine.adapter.config import (
+            DEFAULT_POLICY_CHECKPOINT,
+            DEFAULT_POLICY_CONFIG,
+            WorldEngineConfig,
+        )
+        policy = {
+            "worldengine_root": str(WorldEngineConfig().project_root),
+            "config_path": str(DEFAULT_POLICY_CONFIG),
+            "checkpoint_path": str(DEFAULT_POLICY_CHECKPOINT),
+        }
+        report_name = ".planner_prewarm.json"
+        if slot > 0:
+            policy["prewarm_slot"] = str(slot)
+            report_name = f".planner_prewarm_slot{slot}.json"
+        planner_prewarm.start(policy, PROJECT_ROOT / "logs" / report_name)
+    except Exception:
+        pass
+
+
+def _spawn_simulator(slot: int = 0) -> None:
+    """Best-effort async framework prewarm for the WorldEngine simulator."""
+    try:
+        from mcp_servers.worldengine.adapter import simulator_prewarm
+        from mcp_servers.worldengine.adapter.config import WorldEngineConfig
+        policy = {"worldengine_root": str(WorldEngineConfig().project_root)}
+        report_name = ".simulator_prewarm.json"
+        if slot > 0:
+            policy["prewarm_slot"] = str(slot)
+            report_name = f".simulator_prewarm_slot{slot}.json"
+        simulator_prewarm.start(policy, PROJECT_ROOT / "logs" / report_name)
+    except Exception:
+        pass
+
+
+def start(*, tool06_workers: int = 1) -> None:
+    """幂等点火，立即返回；支持按 Tool 06 并发槽位预热多组独立 WorldEngine socket。"""
     global _started
+    n_slots = max(1, int(tool06_workers))
+    new_slots: list[int] = []
+    start_video = False
     with _lock:
-        if _started:
-            return
-        _started = True
-    threading.Thread(target=_spawn, name="video-retriever-prewarm", daemon=True).start()
-    atexit.register(_stop)
+        if not _started:
+            _started = True
+            start_video = True
+        for slot in range(n_slots):
+            if slot not in _started_we_slots:
+                _started_we_slots.add(slot)
+                new_slots.append(slot)
+    if start_video:
+        threading.Thread(target=_spawn, name="video-retriever-prewarm", daemon=True).start()
+        atexit.register(_stop)
+    for slot in new_slots:
+        threading.Thread(target=_spawn_planner, args=(slot,), name=f"planner-framework-prewarm-{slot}", daemon=True).start()
+        threading.Thread(target=_spawn_simulator, args=(slot,), name=f"simulator-framework-prewarm-{slot}", daemon=True).start()
 
 
 def _stop() -> None:

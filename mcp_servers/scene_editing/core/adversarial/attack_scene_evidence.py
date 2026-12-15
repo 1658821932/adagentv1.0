@@ -10,13 +10,29 @@ import acceptance_policy as policy
 from run_ego_reference import EGO_FRONT,EGO_REAR,EGO_WIDTH,polygon
 
 
-def initial_road_failure(times, xy, yaw, size, road, margin):
-    """Describe a fixed-prefix road rejection requiring only the vehicle center
-    to lie inside the official drivable area."""
+def initial_road_failure(times, xy, yaw, size, road, margin, *, check_footprint=True):
+    """Describe a fixed-prefix road rejection against the official drivable area.
+
+    When check_footprint=True (default, used for added vehicles and catalog asset
+    compatibility), all four vehicle corners must lie strictly inside the official
+    drivable area with at least ``margin`` clearance. When check_footprint=False
+    (used for existing recorded vehicles so parked cars can still be selected and
+    adjusted later), only the body center is checked.
+    """
     from ego_road_checks import check_drivable_area_official
 
-    report = check_drivable_area_official(times, xy, yaw, road,
-        front=0.0, rear=0.0, width=0.0, min_margin_m=0.0)
+    if check_footprint:
+        length = float(size[0])
+        width = float(size[1])
+        front = length / 2.0
+        rear = length / 2.0
+        min_margin = float(margin)
+    else:
+        front = rear = width = min_margin = 0.0
+    report = check_drivable_area_official(
+        times, xy, yaw, road,
+        front=front, rear=rear, width=width, min_margin_m=min_margin,
+    )
     if report['passed']:
         return None
     violations = report['violations']
@@ -35,6 +51,117 @@ def initial_road_failure(times, xy, yaw, size, road, margin):
             worst_corner_margin_m=round(worst, 6), required_margin_m=margin))
 
 
+def _surface_poses_supported(xy_arr, yaw_arr, size, surface_ctx, max_residual_m=0.1):
+    """Return True when every pose has valid planar 3DGS road-height support."""
+    if not surface_ctx:
+        return True
+    surface = surface_ctx['surface']
+    recon = surface_ctx['recon']
+    origin = surface_ctx['origin']
+    yaw0 = float(surface_ctx['yaw0'])
+    rotation = surface_ctx['rotation']
+    length, width = float(size[0]), float(size[1])
+    recon_xy = np.asarray(xy_arr, float) @ rotation.T + origin[:2, 3] - recon[:2]
+    for pos_recon, angle in zip(recon_xy, yaw_arr):
+        try:
+            plane = surface.placement_plane(float(pos_recon[0]), float(pos_recon[1]), length, width, yaw0 + float(angle))
+        except ValueError:
+            return False
+        if plane['max_corner_residual_m'] > max_residual_m:
+            return False
+    return True
+
+
+def snap_initial_pose_to_road(
+    x_m,
+    y_m,
+    yaw_rad,
+    size,
+    road,
+    margin,
+    *,
+    max_shift_m=2.5,
+    surface_ctx=None,
+    obstacle_polys=None,
+    max_surface_residual_m=0.1,
+    prefix_times=None,
+    prefix_xy=None,
+    prefix_yaw=None,
+):
+    """Deterministically snap an added-vehicle t=0 pose inward onto legal road surface.
+
+    Searches concentric rings from 0.25m up to ``max_shift_m``, prioritizing pure lateral
+    shifts (+-90 deg relative to ``yaw_rad``) so longitudinal arrival timing is preserved.
+    Returns ``(sx, sy, snapped_bool)`` or ``None`` if no legal shift exists within budget.
+    """
+    from ego_road_checks import check_drivable_area_official
+
+    x0, y0, h0 = float(x_m), float(y_m), float(yaw_rad)
+    length, width = float(size[0]), float(size[1])
+    half_l = length / 2.0
+    req_margin = float(margin)
+    base_times = np.asarray([0.0], float) if prefix_times is None else np.asarray(prefix_times, float)
+    base_xy = np.asarray([[x0, y0]], float) if prefix_xy is None else np.asarray(prefix_xy, float)
+    base_yaw = np.asarray([h0], float) if prefix_yaw is None else np.asarray(prefix_yaw, float)
+    obstacles = list(obstacle_polys or ())
+
+    def _eval_shift(dx, dy):
+        shifted_xy = base_xy + np.array([dx, dy], float)
+        rep = check_drivable_area_official(
+            base_times, shifted_xy, base_yaw, road,
+            front=half_l, rear=half_l, width=width, min_margin_m=req_margin,
+        )
+        if not rep['passed']:
+            return None
+        if obstacles:
+            body = polygon(float(shifted_xy[0, 0]), float(shifted_xy[0, 1]), float(base_yaw[0]), length, width)
+            for obs in obstacles:
+                if body.intersection(obs).area > 1e-9:
+                    return None
+        if surface_ctx is not None and not _surface_poses_supported(
+            shifted_xy, base_yaw, size, surface_ctx, max_residual_m=max_surface_residual_m
+        ):
+            return None
+        return float(rep['worst_corner_margin_m'])
+
+    if _eval_shift(0.0, 0.0) is not None:
+        return (x0, y0, False)
+
+    limit = max(0.0, float(max_shift_m))
+    if limit <= 0.0:
+        return None
+    radii = [round(0.25 * k, 4) for k in range(1, int(math.floor(limit / 0.25)) + 1)]
+    if not radii or limit - radii[-1] > 1e-6:
+        radii.append(limit)
+    # Lateral-first angle pairs so longitudinal contact timing stays intact.
+    angle_groups_deg = (
+        (90.0, -90.0),
+        (75.0, -75.0),
+        (105.0, -105.0),
+        (60.0, -60.0),
+        (120.0, -120.0),
+        (45.0, -45.0),
+        (135.0, -135.0),
+        (30.0, -30.0),
+        (150.0, -150.0),
+        (0.0, 180.0),
+    )
+    for r in radii:
+        for pair in angle_groups_deg:
+            best = None
+            for deg in pair:
+                ang = h0 + math.radians(deg)
+                dx = r * math.cos(ang)
+                dy = r * math.sin(ang)
+                worst_margin = _eval_shift(dx, dy)
+                if worst_margin is not None:
+                    if best is None or worst_margin > best[0]:
+                        best = (worst_margin, x0 + dx, y0 + dy)
+            if best is not None:
+                return (float(best[1]), float(best[2]), True)
+    return None
+
+
 def find_road_compatible_asset(assets, requested, times, xy, yaw, road, margin):
     """Keep the pose and choose the closest-sized catalog asset that fits the road."""
     alternatives = (asset for asset in assets if asset['asset_id'] != requested['asset_id'])
@@ -43,7 +170,7 @@ def find_road_compatible_asset(assets, requested, times, xy, yaw, road, margin):
         asset['asset_id'],
     ))
     return next((asset for asset in ranked if initial_road_failure(
-        times, xy, yaw, asset['size_m'], road, margin) is None), None)
+        times, xy, yaw, asset['size_m'], road, margin, check_footprint=True) is None), None)
 
 
 def _sample(times,values,query):
@@ -180,7 +307,7 @@ def preview_options(options,times,ego,yaw,actors,road,assets,constraints,require
                     edit_start_s=float(constraints.get('attack_prefix_lock_s',0.)),constraints=constraints)) is None
             else:raise ValueError('Unknown preview operation')
             initial_road = initial_road_failure(times[:1], xy[:1], angles[:1], size, road,
-                constraints.get('official_margin_m', .1))
+                constraints.get('official_margin_m', .1), check_footprint=(operation == 'add_vehicle'))
             row['initial_road_passed'] = initial_road is None
             if initial_road is not None:
                 row['initial_road_rejection'] = initial_road

@@ -48,7 +48,7 @@ class AsyncFileMonitor:
 
             all_files = list(self.folder_path.glob("*.pkl"))
             if not all_files:
-                time.sleep(1)
+                time.sleep(0.05)
                 continue
 
             # Group files by prefix
@@ -82,7 +82,7 @@ class AsyncFileMonitor:
                     self.prefix = prefix
                     return True
 
-            time.sleep(1)
+            time.sleep(0.05)
 
         self.logger.warning(f"Timeout waiting for sufficient files after {self.max_wait_time} seconds")
         return False

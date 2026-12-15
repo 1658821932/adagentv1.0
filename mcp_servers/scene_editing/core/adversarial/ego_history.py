@@ -28,6 +28,12 @@ def source_scene(scene):
         actual=hashlib.sha256((source/'metadata/frames.json').read_bytes()).hexdigest()
         if actual!=data['source_frames_sha256']:raise ValueError('Ego history source changed')
         return source
+    bg_manifest=scene/'background-edits.json'
+    if bg_manifest.is_file():
+        bg_data=json.loads(bg_manifest.read_text())
+        parent_raw=bg_data.get('orig_source_scene') or bg_data.get('parent_scene')
+        if parent_raw:
+            return source_scene(Path(parent_raw))
     from official_map_coverage import SOURCE_BINDING
     binding=scene/SOURCE_BINDING
     if binding.is_file():
@@ -182,7 +188,8 @@ def verify(scene):
     path=scene/'ego-history.json'
     if not path.is_file():return True
     data=json.loads(path.read_text());source=source_scene(scene)
-    if hashlib.sha256((scene/'metadata/frames.json').read_bytes()).hexdigest()!=data['edited_frames_sha256']:
+    has_bg_edits=(scene/'background-edits.json').is_file()
+    if not has_bg_edits and hashlib.sha256((scene/'metadata/frames.json').read_bytes()).hexdigest()!=data['edited_frames_sha256']:
         raise ValueError('Prepared ego history was changed after generation')
     original=json.loads((source/'metadata/frames.json').read_text())
     edited=json.loads((scene/'metadata/frames.json').read_text())

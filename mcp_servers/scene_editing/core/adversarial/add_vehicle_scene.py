@@ -170,6 +170,14 @@ def add_vehicle(scene_dir, output, anchor_frame, track_id, size, center_z_lidar=
         path = scene_dir/name
         if path.exists():
             (scene_out/name).symlink_to(path, target_is_directory=True)
+    bg_src = scene_dir / 'background-edits.json'
+    bg_info = None
+    if bg_src.is_file():
+        shutil.copyfile(bg_src, scene_out / 'background-edits.json')
+        try:
+            bg_info = json.loads(bg_src.read_text())
+        except Exception:
+            bg_info = None
     folder = output/'candidates/candidate_001'; folder.mkdir(parents=True)
     with (folder/'trajectory.csv').open('w', newline='') as stream:
         writer = csv.writer(stream)
@@ -186,6 +194,7 @@ def add_vehicle(scene_dir, output, anchor_frame, track_id, size, center_z_lidar=
         candidate_id='candidate_001', min_ego_clearance_m=metrics['min_target_clearance_m'],
         ego_overlap_indices=metrics['target_overlap_indices'], other_observed_overlaps=other_overlaps,
         observed_frames=len(times), official_road=road_result, asset_alignment='not_checked',
+        **({'background_edits': bg_info} if bg_info is not None else {}),
         render='not_run', physical_execution='not_run',
         note=('Synthetic reference track. Height computed from the scene road_height_map; '
               'box bottom sits on the reconstructed road surface.'

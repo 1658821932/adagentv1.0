@@ -55,10 +55,32 @@ class EgoHistoryRoute(InputModel):
         return self
 
 
+def resolve_edit_plan_attack_input(plan_result: dict[str, Any], rank: int | None = None) -> dict[str, Any]:
+    """Extract a concrete AttackInput dictionary from an edit_planner result by rank."""
+    ready_plans = plan_result.get("ready_plans")
+    if isinstance(ready_plans, list) and ready_plans:
+        if rank is None:
+            for item in ready_plans:
+                if isinstance(item, dict) and isinstance(item.get("attack_input"), dict):
+                    return dict(item["attack_input"])
+        else:
+            for item in ready_plans:
+                if isinstance(item, dict) and item.get("rank") == rank and isinstance(item.get("attack_input"), dict):
+                    return dict(item["attack_input"])
+            raise ValueError(f"Requested plan_rank={rank} not found in edit_planner.ready_plans")
+    top_input = plan_result.get("attack_input")
+    if rank is None and isinstance(top_input, dict):
+        return dict(top_input)
+    raise ValueError("Referenced edit_planner result contains no usable ready_plans/attack_input")
+
+
 class AttackInput(InputModel):
-    scene_ref: SceneReference | NonEmptyStr = Field(description="Full source-scene reference or saved retrieval-result JSON path.")
-    instruction: NonEmptyStr = Field(description="Qualitative vehicle-edit request for the selected source scene.")
-    operation: Literal["auto", "edit_existing", "add_vehicle", "ego_only"] = Field(description="auto lets the SubAgent select/switch existing or added actors using plan_options. Explicit operations remain binding caller requirements.")
+    edit_plan_ref: NonEmptyStr | None = Field(default=None, description="Tool 04 edit_planner result_ref JSON path; hydrates attack_input by rank.")
+    plan_rank: PositiveInt | None = Field(default=None, description="1-based rank in edit_plan_ref.ready_plans.")
+    plan_ranks: Annotated[list[PositiveInt], Field(min_length=1, max_length=3)] | None = Field(default=None, description="1..3 ranks from edit_plan_ref.ready_plans to edit in parallel for batch policy_runner.")
+    scene_ref: SceneReference | NonEmptyStr | None = Field(default=None, description="Source scene reference or retrieval result JSON path (optional with edit_plan_ref).")
+    instruction: NonEmptyStr | None = Field(default=None, description="Vehicle-edit request (optional with edit_plan_ref).")
+    operation: Literal["auto", "edit_existing", "add_vehicle", "ego_only"] | None = Field(default=None, description="Edit mode (optional with edit_plan_ref).")
     plan_options: Annotated[list[AttackPlanOption],Field(max_length=3)] = Field(default_factory=list,description="Unranked coarse suggestions, not hard task contracts. The SubAgent chooses one or adapts it within the same scene/task/budget.")
     target_track: NonEmptyStr | None = Field(default=None, description="Optional existing-vehicle track ID from annotations. If absent, the backend must select an evidenced track from scene annotations before editing; never guess a role ID or frame number.")
     maneuver: Literal["stationary", "moving"] | None = Field(default=None, description="Required for add_vehicle: stationary or moving.")
@@ -78,13 +100,41 @@ class AttackInput(InputModel):
     reference_kinematics: dict[str, Any] | None = Field(default=None, description="Optional structured kinematics from upstream failure analysis (ego/other speed, yaw change, stationary flag, size_m).")
     reference_bev_image: NonEmptyStr | None = Field(default=None, description="Optional upstream failure BEV image path used as visual imitation reference during object selection.")
     spatial_hint: dict[str, Any] | None = Field(default=None, description="Optional approximate attack_start_xy_m and conflict_zone_xy_m in initial-ego frame from Tool 04.")
+    background_edits: list[dict[str, Any]] | None = Field(default=None, description="Optional 1..2 deterministic 3DGS-safe background vehicle edits (delay or remove moving ckpt rigid_object blockers).")
     reuse_completed_from: NonEmptyStr | None = Field(default=None, description="Prior attack service run. Reuse verified completed object_selection and verified trajectory candidates only when scene, instruction, assets and constraints match; recompute cleanly if incomplete or stale.")
 
     @model_validator(mode="before")
     @classmethod
     def resolve_scene_reference(cls, value):
-        if isinstance(value, dict) and isinstance(value.get("scene_ref"), str):
-            value = dict(value)
+        if not isinstance(value, dict):
+            return value
+        value = dict(value)
+        if isinstance(value.get("edit_plan_ref"), str) and value.get("edit_plan_ref", "").strip():
+            plan_result = load_tool_result(value["edit_plan_ref"], "edit_planner")
+            ranks = value.get("plan_ranks")
+            if isinstance(ranks, list) and len(ranks) > 1:
+                resolved_any = False
+                first_err = None
+                for rank in ranks:
+                    try:
+                        resolve_edit_plan_attack_input(plan_result, rank)
+                        resolved_any = True
+                        break
+                    except Exception as exc:
+                        if first_err is None:
+                            first_err = exc
+                if not resolved_any:
+                    raise first_err or ValueError("No valid rank found in edit_plan_ref.ready_plans")
+            else:
+                target_rank = ranks[0] if isinstance(ranks, list) and ranks else value.get("plan_rank")
+                hydrated = resolve_edit_plan_attack_input(plan_result, target_rank)
+                merged = dict(hydrated)
+                for key, item in value.items():
+                    if item is None and key in merged and merged[key] is not None:
+                        continue
+                    merged[key] = item
+                value = merged
+        if isinstance(value.get("scene_ref"), str):
             result = load_tool_result(value["scene_ref"], "video_retriever")
             if not isinstance(result.get("scene_ref"), dict):
                 raise ValueError("Referenced video_retriever result has no scene_ref object")
@@ -93,6 +143,16 @@ class AttackInput(InputModel):
 
     @model_validator(mode="after")
     def operation_arguments(self):
+        if self.edit_plan_ref and isinstance(self.plan_ranks, list) and len(self.plan_ranks) > 1:
+            if not self.prepare_ego_history and self.ego_history_target_speed_mps is not None:
+                raise ValueError('ego_history_target_speed_mps requires prepare_ego_history=true')
+            if self.ego_history_route is not None and (not self.prepare_ego_history or self.ego_history_target_speed_mps is not None):
+                raise ValueError('ego_history_route requires prepare_ego_history=true and uses its own optional end_speed_mps')
+            if self.vehicle is not None and self.vehicle_catalog_class is not None:
+                raise ValueError('Specify either an explicit vehicle or a catalog class')
+            return self
+        if self.scene_ref is None or self.instruction is None or self.operation is None:
+            raise ValueError("scene_ref, instruction, and operation are required (directly or via edit_plan_ref)")
         if not self.prepare_ego_history and self.ego_history_target_speed_mps is not None:
             raise ValueError('ego_history_target_speed_mps requires prepare_ego_history=true')
         if self.ego_history_route is not None and (not self.prepare_ego_history or self.ego_history_target_speed_mps is not None):
@@ -110,6 +170,9 @@ class AttackInput(InputModel):
                 raise ValueError('auto with only added-vehicle options requires a supplied vehicle asset')
             return self
         if self.plan_options:raise ValueError('plan_options are for auto; explicit operations keep their original fixed semantics')
+        if self.background_edits is not None:
+            from common.background_edits import normalize_background_edits
+            self.background_edits = normalize_background_edits(self.background_edits) or None
         if self.operation == "ego_only":
             if has_vehicle or self.maneuver is not None or self.target_track is not None:
                 raise ValueError("ego_only rejects vehicle, maneuver and target_track; it runs Stage A ego history preparation and exports the scene directly")
@@ -164,10 +227,14 @@ class AttackOutput(OutputModel):
     submission_path: NonEmptyStr
     checks: StageChecks
     annotation_changes: dict[str, Any]
+    background_edits: dict[str, Any] | None = Field(default=None, description="Optional summary of verified 3DGS-safe background vehicle edits (removed_tracks / delayed_tracks) applied during attack construction.")
     simulation_input: SimulationInput | None = Field(default=None, description="Prepared exact edited native scene/asset paths for tool06; null if export-report explains unavailable assets/conversion. A frozen metadata directory alone is not executable.")
     native_export: dict[str, Any] | None = Field(default=None, description="Native export status, reason and report_path. Inspect this when simulation_input is null; never guess an executable folder.")
     rendered_videos: dict[str, NonEmptyStr] = Field(default_factory=dict, description="Camera name to edited render path; empty until rendered. Original recordings must not be relabelled as edited renders.")
     pdm_probe_result_path: NonEmptyStr | None = Field(default=None, description="Completed self-check bound to the submitted candidate; tool06 verifies it against the frozen scene before reuse.")
+    batch_results: list[dict[str, Any]] | None = Field(default=None, description="Per-rank parallel batch results.")
+    batch_scenario_pkls: list[NonEmptyStr] | None = Field(default=None, description="Succeeded scenario .pkl paths for batch policy_runner.")
+    batch_asset_folders: list[NonEmptyStr] | None = Field(default=None, description="Per-scene asset dirs matching batch_scenario_pkls.")
 
 class EgoInput(InputModel):
     attack_result: AttackOutput | NonEmptyStr = Field(description="Full attack result, successful envelope or saved attack-result JSON path.")

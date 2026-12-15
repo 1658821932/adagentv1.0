@@ -380,6 +380,7 @@ def adaptive_pool(monkeypatch,tmp_path,qualified_at):
                 reference_screen_passed=passed,pdm_probe_eligible=passed,failed_checks=[],
                 construction_goal=dict(goal_met=passed,dense=dict(position_error_m=0.)))
     monkeypatch.setattr(pool_module,'ControlSearch',Search)
+    monkeypatch.setattr(pool_module,'STRICT_SCREEN_WORKERS',1)
     return Editor()
 
 

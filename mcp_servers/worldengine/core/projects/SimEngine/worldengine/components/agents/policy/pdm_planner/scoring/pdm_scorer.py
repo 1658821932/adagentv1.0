@@ -15,6 +15,7 @@ from nuplan.planning.simulation.observation.idm.utils import (
     is_agent_behind,
 )
 from nuplan.planning.simulation.trajectory.trajectory_sampling import TrajectorySampling
+import shapely
 from shapely import Point, creation
 
 from worldengine.components.agents.policy.pdm_planner.observation.pdm_observation import (
@@ -524,15 +525,12 @@ class PDMScorer:
         Calculates progress along the centerline.
         """
 
-        # calculate raw progress in meter
-        progress_in_meter = np.zeros(self._num_proposals, dtype=np.float64)
-        for proposal_idx in range(self._num_proposals):
-            start_point = Point(
-                *self._ego_coords[proposal_idx, 0, BBCoordsIndex.CENTER]
-            )
-            end_point = Point(*self._ego_coords[proposal_idx, -1, BBCoordsIndex.CENTER])
-            progress = self._centerline.project([start_point, end_point])
-            progress_in_meter[proposal_idx] = progress[1] - progress[0]
+        # calculate raw progress in meter (vectorized GEOS projection, bit-for-bit identical)
+        start_points = creation.points(self._ego_coords[:, 0, BBCoordsIndex.CENTER])
+        end_points = creation.points(self._ego_coords[:, -1, BBCoordsIndex.CENTER])
+        start_progress = np.asarray(self._centerline.project(start_points), dtype=np.float64)
+        end_progress = np.asarray(self._centerline.project(end_points), dtype=np.float64)
+        progress_in_meter = end_progress - start_progress
 
         self._progress_raw = np.clip(progress_in_meter, a_min=0, a_max=None)
 
@@ -583,7 +581,8 @@ class PDMScorer:
             self._num_proposals, dtype=np.float64
         )
 
-        for proposal_idx in range(self._num_proposals):
+        oncoming_any = oncoming_traffic_masks.any(axis=1)
+        for proposal_idx in np.where(oncoming_any)[0]:
             oncoming_traffic_progress, oncoming_traffic_mask = (
                 cum_progress[proposal_idx],
                 oncoming_traffic_masks[proposal_idx],
@@ -630,24 +629,16 @@ class PDMScorer:
         )
 
         centerline = self._centerline.linestring
-
-        for proposal_idx in range(self._num_proposals):
-            consecutive_exceeds = 0
-            for time_idx in range(self._proposal_sampling.num_poses + 1):
-                ego_position = Point(
-                    *self._ego_coords[proposal_idx, time_idx, BBCoordsIndex.CENTER]
-                )
-
-                lateral_deviation = ego_position.distance(centerline)
-
-                if lateral_deviation > lateral_deviation_limit:
-                    consecutive_exceeds += 1
-                else:
-                    consecutive_exceeds = 0
-
-                if consecutive_exceeds >= continuous_steps_required:
-                    lane_keeping_scores[proposal_idx] = 0.0
-                    break
+        center_points = creation.points(self._ego_coords[:, :, BBCoordsIndex.CENTER])
+        lateral_deviations = shapely.distance(center_points, centerline)
+        exceeds = lateral_deviations > lateral_deviation_limit
+        if continuous_steps_required <= 0:
+            lane_keeping_scores[:] = 0.0
+        elif continuous_steps_required <= exceeds.shape[1]:
+            cs = np.cumsum(exceeds.astype(np.int32), axis=1)
+            win_sums = cs[:, continuous_steps_required - 1 :].copy()
+            win_sums[:, 1:] -= cs[:, :-continuous_steps_required]
+            lane_keeping_scores[np.any(win_sums >= continuous_steps_required, axis=1)] = 0.0
 
         self._weighted_metrics[WeightedMetricIndex.LANE_KEEPING] = lane_keeping_scores
 
@@ -735,18 +726,29 @@ class PDMScorer:
             if not active_mask.any():
                 break
 
-            active_indices = np.where(active_mask)[0]
+            step_moving_mask = active_mask & (~stopped_mask[:, time_idx])
+            if not step_moving_mask.any():
+                continue
+            active_indices = np.where(step_moving_mask)[0]
 
             for step_idx in range(n_future_steps):
+                if len(active_indices) == 0:
+                    break
                 current_time_idx = time_idx + future_time_idcs[step_idx]
+                obs_at_t = self._observation[current_time_idx]
+                if len(obs_at_t) == 0:
+                    continue
                 delta_t = delta_ts[step_idx]
 
-                # Lazy polygon creation: only for active proposals at this step
-                active_coords = coords_exterior[active_indices, time_idx].copy()
-                active_coords += dxy_per_s[active_indices, time_idx, None, :] * delta_t
-                active_polygons = creation.polygons(active_coords)
+                if delta_t == 0.0:
+                    active_polygons = self._ego_polygons[active_indices, time_idx]
+                else:
+                    # Lazy polygon creation: only for active moving proposals at this step
+                    active_coords = coords_exterior[active_indices, time_idx].copy()
+                    active_coords += dxy_per_s[active_indices, time_idx, None, :] * delta_t
+                    active_polygons = creation.polygons(active_coords)
 
-                intersecting = self._observation[current_time_idx].query(
+                intersecting = obs_at_t.query(
                     active_polygons, predicate="intersects"
                 )
 
@@ -759,7 +761,6 @@ class PDMScorer:
                 proposal_idxs = active_indices[local_idxs]
 
                 # Gather tokens for all pairs
-                obs_at_t = self._observation[current_time_idx]
                 tokens = [obs_at_t.tokens[gi] for gi in geometry_idxs]
 
                 # ---- Batch filter known exclusions ----
@@ -800,6 +801,7 @@ class PDMScorer:
                 is_behind = rel_angles > BEHIND_THRESHOLD
 
                 # ---- Process each pair with precomputed geometry ----
+                deactivated_any = False
                 for i in range(len(kept_proposal_idxs)):
                     pidx = kept_proposal_idxs[i]
                     token = kept_tokens[i]
@@ -830,7 +832,10 @@ class PDMScorer:
                         ttc_scores[pidx] = 0.0
                         self._ttc_time_idcs[pidx] = float(time_idx)
                         active_mask[pidx] = False
+                        deactivated_any = True
                     else:
                         temp_collided_track_ids[pidx].append(token)
+                if deactivated_any:
+                    active_indices = active_indices[active_mask[active_indices]]
 
         self._weighted_metrics[WeightedMetricIndex.TTC] = ttc_scores

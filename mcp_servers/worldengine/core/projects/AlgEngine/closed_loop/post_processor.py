@@ -4,6 +4,9 @@ import torch
 import mmcv
 from pyquaternion import Quaternion
 
+_TRAJ_VOCAB_CACHE = {}
+
+
 class ScorePostProcessor:
     def __init__(
             self,
@@ -11,9 +14,20 @@ class ScorePostProcessor:
             current_pkl,
             **kwargs
             ):
+        cfg_key = str(config)
+        cached = _TRAJ_VOCAB_CACHE.get(cfg_key)
+        if cached is None:
+            cached = np.load(config)
+            _TRAJ_VOCAB_CACHE[cfg_key] = cached
+        self.traj = cached
+        self._current_pkl = current_pkl
+        self._data_info = None
 
-        self.traj = np.load(config)
-        self.data_info = mmcv.load(current_pkl, file_format="pkl")
+    @property
+    def data_info(self):
+        if self._data_info is None:
+            self._data_info = mmcv.load(self._current_pkl, file_format="pkl")
+        return self._data_info
 
     def process(self, result):
         plan_idx = result['chosen_ind']

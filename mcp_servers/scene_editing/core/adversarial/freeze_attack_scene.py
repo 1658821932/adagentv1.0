@@ -145,6 +145,14 @@ def freeze(scene_dir, attack_run, candidate_id, target_track, output):
         if src.exists():
             (output / name).symlink_to(src, target_is_directory=True)
             linked.append(name)
+    bg_src = scene_dir / 'background-edits.json'
+    bg_info = None
+    if bg_src.is_file():
+        shutil.copyfile(bg_src, output / 'background-edits.json')
+        try:
+            bg_info = json.loads(bg_src.read_text())
+        except Exception:
+            bg_info = None
 
     # roundtrip check: re-read the frozen pack and compare with the candidate CSV
     times2, _, _, objects = scene_from_frames(json.loads((metadata / 'frames.json').read_text()), target_track)
@@ -167,6 +175,7 @@ def freeze(scene_dir, attack_run, candidate_id, target_track, output):
               'only, no Galilean term)',
         preserved='timestamps, cameras, all other actors, box z/dimensions, ego2global, map files',
         metadata_copied=copied, directory_symlinks=linked,
+        **({'background_edits': bg_info} if bg_info is not None else {}),
         roundtrip_max_abs_error_xy_m=err_xy, roundtrip_max_abs_error_yaw_rad=err_yaw,
         note='Counterfactual frozen attack scene for offline defense editing; other actors stay recorded '
              'and do not react; interpolated motion between 2 Hz samples is an assumption, not observation'))

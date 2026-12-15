@@ -155,10 +155,6 @@ def screen_attack(times, ego_xy, ego_yaw, actors, target, seed_xy, seed_yaw,
     prefix_error = float(np.linalg.norm(dense_xy[fixed] - sample_xy(times, seed_xy, dense_times[fixed]), axis=1).max()) if fixed.any() else 0.
     history_change=float(np.linalg.norm(dense_xy[prefix]-sample_xy(times,seed_xy,dense_times[prefix]),axis=1).max()) if prefix.any() else 0.
     static = np.array_equal(dense_xy, np.tile(dense_xy[0], (len(dense_xy), 1))) and np.array_equal(dense_yaw, np.full(len(dense_yaw), dense_yaw[0]))
-    road = check_drivable_area_official(dense_times[:1] if static else dense_times,
-        dense_xy[:1] if static else dense_xy, dense_yaw[:1] if static else dense_yaw, official_road,
-        front=target['size_m'][0] / 2, rear=target['size_m'][0] / 2,
-        width=target['size_m'][1], min_margin_m=float(constraints.get('official_margin_m', policy.OFFICIAL_MARGIN_M)))
     # Cache only immutable scene geometry, scoped to this editor and exact grid.
     # No raw-data hashes and no cache reuse between scene instances.
     cache = geometry_cache if geometry_cache is not None else {}
@@ -186,6 +182,10 @@ def screen_attack(times, ego_xy, ego_yaw, actors, target, seed_xy, seed_yaw,
         target_shapes = np.repeat(target_shapes, len(dense_times))
     clearances = shapely.distance(target_shapes, cache['ego_bodies'])
     contacts = np.flatnonzero(shapely.area(shapely.intersection(target_shapes, cache['ego_bodies'])) > 1e-9).tolist()
+    road = check_drivable_area_official(dense_times[:1] if static else dense_times,
+        dense_xy[:1] if static else dense_xy, dense_yaw[:1] if static else dense_yaw, official_road,
+        front=target['size_m'][0] / 2, rear=target['size_m'][0] / 2,
+        width=target['size_m'][1], min_margin_m=float(constraints.get('official_margin_m', policy.OFFICIAL_MARGIN_M)))
     other_contacts = []
     checked_pairs = missing_pairs = 0
     for track, valid, shapes, states in cache['actors']:
@@ -238,19 +238,57 @@ def screen_attack(times, ego_xy, ego_yaw, actors, target, seed_xy, seed_yaw,
     if (not constraints.get('stationary_target', False) and ref_other and not ref_other.get('is_stationary')
             and ref_other.get('yaw_change_deg') is not None and abs(float(ref_other['yaw_change_deg'])) >= 25.0):
         ref_yaw_deg = float(ref_other['yaw_change_deg'])
-        unwrapped_deg = np.degrees(np.unwrap(dense_yaw))
-        signed_yaw_deg = float(unwrapped_deg[-1] - unwrapped_deg[0])
+        eval_end_s = (
+            min(float(dense_times[-1]), float(dense_times[contacts[0]]) + 1.0)
+            if contacts
+            else min(float(dense_times[-1]), float(event_window[1]))
+        )
+        turn_mask = dense_times <= eval_end_s + 1e-6
+        if int(np.count_nonzero(turn_mask)) < 2:
+            turn_mask = np.ones(len(dense_times), dtype=bool)
+        unwrapped_deg = np.degrees(np.unwrap(dense_yaw[turn_mask]))
+        delta_deg = unwrapped_deg - unwrapped_deg[0]
+        req_sign = 1.0 if ref_yaw_deg > 0.0 else -1.0
+        signed_yaw_deg = float(delta_deg[-1])
+        peak_in_req_dir = float(np.max(delta_deg * req_sign))
+        peak_signed_yaw_deg = peak_in_req_dir * req_sign
         yaw_span_deg = float(np.max(unwrapped_deg) - np.min(unwrapped_deg))
-        turn_ok = (yaw_span_deg >= 10.0) and (signed_yaw_deg * ref_yaw_deg > 0.0)
+        import os as _os
+        strict_sign = bool(
+            constraints.get('strict_turn_intent_sign')
+            or (_os.getenv('ADAGENT_TURN_INTENT_STRICT') or '').strip().lower() in ('1', 'true', 'yes', 'on')
+        )
+        same_sign_ok = (yaw_span_deg >= 10.0) and (peak_in_req_dir >= 10.0)
+        mirrored_ok = (not strict_sign) and (yaw_span_deg >= 10.0)
+        has_window_contact = any(bool(event_mask[idx]) for idx in contacts)
+        shallow_contact_ok = (not strict_sign) and has_window_contact and (yaw_span_deg >= 3.0)
+        turn_ok = same_sign_ok or mirrored_ok or shallow_contact_ok
         checks['turn_intent_motion'] = turn_ok
         turn_intent_evidence = dict(
             ref_yaw_change_deg=round(ref_yaw_deg, 2),
             candidate_signed_yaw_change_deg=round(signed_yaw_deg, 2),
+            candidate_peak_signed_yaw_deg=round(peak_signed_yaw_deg, 2),
             candidate_yaw_span_deg=round(yaw_span_deg, 2),
-            min_required_yaw_span_deg=10.0,
+            eval_end_s=round(eval_end_s, 2),
+            min_required_yaw_span_deg=10.0 if strict_sign or not has_window_contact else 3.0,
+            strict_sign=strict_sign,
+            same_sign=bool(same_sign_ok),
+            mirrored=bool(mirrored_ok and not same_sign_ok),
+            shallow_curve_contact=bool(shallow_contact_ok and not mirrored_ok),
             passed=bool(turn_ok),
         )
+    takeover_mask = (dense_times >= 1.5 - 1e-6) & (dense_times <= 2.5 + 1e-6)
+    takeover_buffer_gap = (
+        float(np.min(np.asarray(clearances)[takeover_mask]))
+        if takeover_mask.any()
+        else None
+    )
+    if (constraints.get('min_takeover_buffer_clearance_m') is not None
+            and not constraints.get('stationary_target', False)
+            and takeover_buffer_gap is not None):
+        checks['takeover_buffer_clearance'] = takeover_buffer_gap >= float(constraints['min_takeover_buffer_clearance_m'])
     precontact_stall_s = None
+    precontact_stall_limit_s = None
     if (not constraints.get('stationary_target', False) and contacts
             and (not ref_other or not ref_other.get('is_stationary'))):
         dt_arr = np.diff(dense_times)
@@ -258,9 +296,20 @@ def screen_attack(times, ego_xy, ego_yaw, actors, target, seed_xy, seed_yaw,
         first_c_t = float(dense_times[contacts[0]])
         pre_mask = dense_times[:-1] < first_c_t - 0.1
         if pre_mask.any() and float(spd_arr[0]) > 1.5:
+            ref_v_start = ref_other.get('speed_start_mps')
+            ref_v_viol = ref_other.get('speed_violation_mps')
+            is_braking_source = (
+                ref_v_viol is not None
+                and (
+                    float(ref_v_viol) <= 2.5
+                    or (ref_v_start is not None and float(ref_v_start) > 1.0 and float(ref_v_viol) <= 0.4 * float(ref_v_start))
+                )
+            )
+            max_stall_s = 2.5 if is_braking_source else 0.6
             stall_s = float(np.sum(dt_arr[pre_mask & (spd_arr < 0.5)]))
             precontact_stall_s = round(stall_s, 2)
-            checks['no_precontact_stall'] = stall_s < 0.6
+            precontact_stall_limit_s = max_stall_s
+            checks['no_precontact_stall'] = stall_s < max_stall_s
     checks = {key:bool(value) for key, value in checks.items()}
     minimum = int(np.argmin(clearances))
     velocity = np.diff(dense_xy, axis=0) / np.diff(dense_times)[:, None]
@@ -279,6 +328,7 @@ def screen_attack(times, ego_xy, ego_yaw, actors, target, seed_xy, seed_yaw,
         overlap_bracket_width_s=None if first is None or first == 0 else float(dense_times[first]-dense_times[first-1]),
         native_first_positive_overlap_s=None if not native_contacts else float(dense_times[native_contacts[0]]),
         observation_min_clearance_m=prefix_gap, post_observation_min_clearance_m=float(clearances[post_index]),
+        takeover_buffer_min_clearance_m=takeover_buffer_gap,
         post_observation_closest_time_s=float(dense_times[post_index]),
         zero_distance_sample_count=int(np.count_nonzero(clearances <= 1e-9)),
         positive_area_overlap_sample_count=len(contacts),
@@ -286,7 +336,8 @@ def screen_attack(times, ego_xy, ego_yaw, actors, target, seed_xy, seed_yaw,
         checked_actor_pairs=checked_pairs, missing_actor_pairs=missing_pairs,
         lane_evidence=dict(status='unknown', reason='Drivable coverage does not identify a lane or certify lane-line compliance'),
         road_evidence=dict(passed=road['passed'], worst_corner_margin_m=road['worst_corner_margin_m'],
-            map_source=road['map_source'], unique_pose_check=static, violation_count=len(road['violations']),
+            map_source=road['map_source'], unique_pose_check=static,
+            violation_count=len(road['violations']),
             violations=road['violations'][:8]), native_sample_count=int(native_mask.sum()),
         interpolated_sample_count=int((~native_mask).sum()),
         max_sample_interval_s=float(np.diff(dense_times).max()),
@@ -295,6 +346,7 @@ def screen_attack(times, ego_xy, ego_yaw, actors, target, seed_xy, seed_yaw,
         feedback['turn_intent_evidence'] = turn_intent_evidence
     if precontact_stall_s is not None:
         feedback['precontact_stall_s'] = precontact_stall_s
+        feedback['precontact_stall_limit_s'] = precontact_stall_limit_s
     if effective['policy_version']=='reference_acceptance.v2':
         feedback['time_contract']=dict(edit_start_s=editable,observation_end_s=prefix_end,danger_start_s=danger_end,
             observation_trajectory_change_m=history_change,

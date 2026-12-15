@@ -67,7 +67,7 @@ def validate_objective(arguments, times, prefix, edit_start_s=None):
             raise ValueError('Invalid keyframe fields')
         interval(frame['time_window_s'], 'keyframe time_window_s', prefix if edit_start_s is None else edit_start_s, float(times[-1]))
         hold = frame['hold_duration_s']
-        if type(hold) not in (int, float) or not np.isfinite(hold) or hold < .1 or hold > frame['time_window_s'][1] - frame['time_window_s'][0] + 1e-9:
+        if type(hold) not in (int, float) or not np.isfinite(hold) or hold < .1 or hold > frame['time_window_s'][1] - frame['time_window_s'][0] + 1e-6:
             raise ValueError('hold_duration_s must be >=0.1s and fit the keyframe window')
         if not set(frame) & {'relative_position', 'heading_difference_rad', 'speed_mps'}:
             raise ValueError('A keyframe needs a position, heading or speed constraint')
@@ -78,7 +78,10 @@ def validate_objective(arguments, times, prefix, edit_start_s=None):
             for name, value in position.items():
                 interval(value, name)
         if 'heading_difference_rad' in frame:
-            interval(frame['heading_difference_rad'], 'heading_difference_rad', -np.pi, np.pi)
+            interval(frame['heading_difference_rad'], 'heading_difference_rad')
+            h0, h1 = frame['heading_difference_rad']
+            if h0 < -np.pi - 1e-6 or h1 > np.pi + 1e-6:
+                raise ValueError('heading_difference_rad is outside its allowed range [-3.14159, 3.14159] ([-pi, pi])')
         if 'speed_mps' in frame:
             interval(frame['speed_mps'], 'speed_mps', 0.)
     if 'edit_window_s' in arguments:

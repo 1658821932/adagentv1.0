@@ -117,6 +117,24 @@ def run_simulation(config_path: str, checkpoint_path: str, model_name: str, data
         manifest_file.write_text(json.dumps(resolved_pkls, ensure_ascii=False, indent=2), encoding="utf-8")
         source_scene = manifest_file
         env["NUM_SCENARIOS"] = str(len(resolved_pkls))
+        stage_assets = current_run("worldengine").input / "compatible_assets"
+        stage_assets.mkdir(parents=True, exist_ok=True)
+        raw_assets = options.get("batch_asset_folders")
+        asset_dirs = (
+            [Path(a).expanduser().resolve() for a in raw_assets]
+            if isinstance(raw_assets, list) and raw_assets
+            else [Path(p).parent / "assets" for p in resolved_pkls]
+        )
+        for asset_dir in asset_dirs:
+            if not asset_dir.is_dir():
+                continue
+            for child in asset_dir.iterdir():
+                dst = stage_assets / child.name
+                if not dst.exists() and not dst.is_symlink():
+                    dst.symlink_to(child.resolve())
+        env["SCENARIO_ASSET_FOLDER_PATH"] = str(stage_assets)
+        if len(resolved_pkls) > 1:
+            env.pop("ADAGENT_COLLISION_TARGET_TRACK", None)
     else:
         source_folder = Path(env.get("SCENARIO_DATA_FOLDER_PATH") or
             runtime.project_root / "data/sim_engine/scenarios/original" / data_type)
@@ -134,6 +152,31 @@ def run_simulation(config_path: str, checkpoint_path: str, model_name: str, data
     env["SCENARIO_DATA_FOLDER_PATH"] = str(stage_dir)
     env["SCENARIO_PKL_FILE_NAME"] = "all_scenarios.pkl"
     run_name = added_name or f"mcp-{datetime.now():%Y%m%d-%H%M%S}"
+    prewarm_slot = (env.get("ADAGENT_PREWARM_SLOT") or "").strip() or None
+    if not env.get("ADAGENT_VAD_PREWARM_SOCKET"):
+        try:
+            from . import planner_prewarm
+            warm = planner_prewarm.locate({
+                "worldengine_root": str(runtime.project_root),
+                "config_path": str(cfg),
+                "checkpoint_path": str(ckpt),
+                "prewarm_slot": prewarm_slot,
+            })
+            if isinstance(warm, dict) and warm.get("socket_path"):
+                env["ADAGENT_VAD_PREWARM_SOCKET"] = warm["socket_path"]
+        except Exception:
+            pass
+    if not env.get("ADAGENT_SIM_PREWARM_SOCKET"):
+        try:
+            from . import simulator_prewarm
+            warm_sim = simulator_prewarm.locate({
+                "worldengine_root": str(runtime.project_root),
+                "prewarm_slot": prewarm_slot,
+            })
+            if isinstance(warm_sim, dict) and warm_sim.get("socket_path"):
+                env["ADAGENT_SIM_PREWARM_SOCKET"] = warm_sim["socket_path"]
+        except Exception:
+            pass
     command = ["bash", str(script), str(cfg), str(ckpt), model_name, data_type, react_type, asset_name or data_type, run_name]
     timeout = int(options.get("timeout", runtime.timeout))
     if timeout <= 0:
@@ -186,6 +229,7 @@ def run_simulation(config_path: str, checkpoint_path: str, model_name: str, data
         "evaluation_scope": evaluation_scope,
         "startup_timing_report": (str(result_dir/'startup_timing/summary.json')
                                   if (result_dir/'startup_timing/summary.json').is_file() else None),
+        "staged_scenario_pkl": str(staged_scene),
         "stdout_tail": completed.stdout[-4000:],
     }
 

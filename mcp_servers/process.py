@@ -5,6 +5,7 @@ from pathlib import Path
 import signal
 import subprocess
 import threading
+import time
 from uuid import uuid4
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -24,7 +25,7 @@ def stop_group(process, record, job_id, grace=2):
 
 
 def run_logged(command, *, cwd, log_path, env=None, timeout=86400, input=None,
-               json_stdout=False):
+               json_stdout=False, cancel_event: threading.Event | None = None):
     """No pipe buffering: logs are visible while the process is running."""
     if type(timeout) not in (int, float) or timeout <= 0:
         raise ValueError("timeout must be positive")
@@ -73,7 +74,32 @@ def run_logged(command, *, cwd, log_path, env=None, timeout=86400, input=None,
                             children = json.loads(children_file.read_text()) if children_file.exists() else []
                             children.append(record)
                             write(children_file, children)
-                    process.communicate(input=input, timeout=timeout)
+                    if cancel_event is None:
+                        process.communicate(input=input, timeout=timeout)
+                    else:
+                        if input is not None and process.stdin is not None:
+                            try:
+                                process.stdin.write(input)
+                                process.stdin.flush()
+                            except BrokenPipeError:
+                                pass
+                            finally:
+                                try:
+                                    process.stdin.close()
+                                except OSError:
+                                    pass
+                        deadline = time.monotonic() + timeout
+                        while True:
+                            if cancel_event.is_set():
+                                raise ProcessCancelled("Process cancelled via cancel_event")
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise subprocess.TimeoutExpired(command, timeout)
+                            try:
+                                process.wait(timeout=min(0.5, remaining))
+                                break
+                            except subprocess.TimeoutExpired:
+                                continue
                 except BaseException:
                     stop_group(process, record, job_id)
                     raise

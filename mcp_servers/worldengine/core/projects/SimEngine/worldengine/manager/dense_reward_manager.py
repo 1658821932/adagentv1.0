@@ -31,6 +31,7 @@ from worldengine.components.agents.policy.pdm_planner.utils.pdm_path import PDMP
 from worldengine.components.agents.policy.pdm_planner.utils.pdm_enums import MultiMetricIndex, WeightedMetricIndex
 from worldengine.components.agents.policy.pdm_planner.observation.pdm_observation import PDMObservation
 from worldengine.components.agents.policy.pdm_planner.observation.pdm_occupancy_map import PDMDrivableMap
+from worldengine.components.agents.policy.pdm_planner.scoring.pdm_scorer import PDMScorer
 from worldengine.components.agents.policy.pdm_planner.simulation.pdm_simulator import PDMSimulator
 from worldengine.components.agents.policy.pdm_planner.simulation.torch_simulator import TorchSimulator
 
@@ -42,16 +43,61 @@ WE_root = os.environ.get("WORLDENGINE_ROOT")
 def wrap_to_pi(theta):
     return (theta+np.pi) % (2*np.pi) - np.pi
 
+
+def _effective_cpu_count() -> int:
+    """Return effective CPU count honoring Linux cgroup v2/v1 CPU quotas and affinity."""
+    try:
+        count = len(os.sched_getaffinity(0))
+    except Exception:
+        count = os.cpu_count() or 8
+    try:
+        with open("/sys/fs/cgroup/cpu.max", "r", encoding="utf-8") as fh:
+            parts = fh.read().strip().split()
+        if len(parts) >= 2 and parts[0] != "max":
+            quota = int(parts[0])
+            period = int(parts[1])
+            if quota > 0 and period > 0:
+                count = min(count, max(1, quota // period))
+    except Exception:
+        pass
+    try:
+        with open("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "r", encoding="utf-8") as fq:
+            quota = int(fq.read().strip())
+        with open("/sys/fs/cgroup/cpu/cpu.cfs_period_us", "r", encoding="utf-8") as fp:
+            period = int(fp.read().strip())
+        if quota > 0 and period > 0:
+            count = min(count, max(1, quota // period))
+    except Exception:
+        pass
+    return max(1, int(count))
+
+
+def _init_scoring_worker() -> None:
+    """Keep per-worker BLAS/OpenMP single-threaded so Pool workers match container CPU quota."""
+    for env_key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        os.environ[env_key] = "1"
+
 class DenseRewardManager(BaseManager):
     """Manager for evaluating autonomous driving system performance metrics"""
     
-    PRIORITY = 20 
+    # Run after MetricManager (PRIORITY=20) so closed-loop scene PDM score is available at the final step.
+    PRIORITY = 25
 
     def __init__(self):
         super(DenseRewardManager, self).__init__()
 
-        self._num_scoring_workers = 8
-        self._scoring_pool = Pool(processes=self._num_scoring_workers)
+        default_workers = min(16, max(4, _effective_cpu_count()))
+        raw_workers = (os.getenv("ADAGENT_DENSE_REWARD_WORKERS") or "").strip()
+        try:
+            self._num_scoring_workers = max(1, min(64, int(raw_workers))) if raw_workers else default_workers
+        except ValueError:
+            self._num_scoring_workers = default_workers
+        self._scoring_pool = Pool(
+            processes=self._num_scoring_workers,
+            initializer=_init_scoring_worker,
+        )
+        self._nuplan_map_root = None
+        self._map_location = None
 
         self._future_sampling = TrajectorySampling(num_poses=self.engine.global_config['reward_sampling_poses'] * 5 + 1, interval_length=0.1)
         self._proposal_sampling = TrajectorySampling(num_poses=self.engine.global_config['reward_sampling_poses'] * 5, interval_length=0.1)
@@ -104,6 +150,17 @@ class DenseRewardManager(BaseManager):
             )
         )
         self.rear_axle_to_center = 1.461
+        self._only_on_failure = os.getenv("ADAGENT_DENSE_REWARD_ONLY_ON_FAILURE", "true").strip().lower() not in (
+            "0",
+            "false",
+            "off",
+            "no",
+        )
+        try:
+            self._failure_threshold = float(os.getenv("ADAGENT_PDM_FAILURE_THRESHOLD", "0.5"))
+        except ValueError:
+            self._failure_threshold = 0.5
+        self._deferred_steps: List[Dict[str, Any]] = []
 
     def before_reset(self):
         """Reset all metrics"""
@@ -120,6 +177,8 @@ class DenseRewardManager(BaseManager):
         self.converter = WE2NuPlanConverter(self.current_scene, self.agent, self.engine)
         nuplan_map_root = self.engine.global_config['nuplan_map_root']
         map_location = self.current_scene.get("map")
+        self._nuplan_map_root = nuplan_map_root
+        self._map_location = map_location
         self.map_api = get_maps_api(nuplan_map_root, "nuplan-maps-v1.0", map_location)
         self.ego_states_list = []
         self.observations_list = []
@@ -127,6 +186,7 @@ class DenseRewardManager(BaseManager):
         self.traffic_light_data_list = []
         self._cached_roadblock_ids = []
         self.route_roadblock_dict = {}  
+        self._deferred_steps = []
 
 
     def after_reset(self):
@@ -186,33 +246,44 @@ class DenseRewardManager(BaseManager):
             detection_tracks = self.converter.convert_to_detections_tracks_from_agent_input(self.current_step)
             self.detection_tracks_list.append(detection_tracks)
         
-        if self.current_step >= self.num_history - 1: 
-            pdm_results = self.compute_pdm_scores(pdm_closed_trajectory)
-            pkl_filename = f"{self.current_scene['id']}_step_{self.current_step}_scores.pkl"
-            pkl_path = os.path.join(self.engine.global_config['data_output_dir'], "pdms_pkl", pkl_filename)
-
-            os.makedirs(os.path.dirname(pkl_path), exist_ok=True)
-            # IL_plan_idx
-            self._convert_trajectory()
-            target_traj = self._traj_info[SD.POSITION][self.current_step + 1 : self.current_step + self.engine.global_config['reward_sampling_poses'] + 1, :2] # TODO: transform to current ego state
-            target_traj = target_traj - self.agent.current_position
-            target_point = self._traj_info[SD.POSITION][self.current_step + 1, :2]
-            all_traj_points = self.center_traj[:, ::5, :2]
-            all_traj_points = all_traj_points[:,1,:2]
-            losses = np.sum((all_traj_points - target_point) ** 2, axis=1)  # shape: [8192]
-            best_idx = np.argmin(losses)
-            pdm_results.update({
-                'IL_plan_idx': best_idx,
-                'target_traj': target_traj
-            })
-
-            with open(pkl_path, 'wb') as f:
-                pickle.dump(pdm_results, f)
-            
-            if not hasattr(self, 'pkl_paths_list'):
-                self.pkl_paths_list = []
-            self.pkl_paths_list.append(pkl_path)
-            self.save_pkl_paths()
+        if self.current_step >= self.num_history - 1:
+            if not self._only_on_failure:
+                self._compute_and_save_step(
+                    step_idx=self.current_step,
+                    pdm_closed_trajectory=pdm_closed_trajectory,
+                    planner_input=self.planner_input,
+                    planner_initialization=planner_initialization,
+                    cached_roadblock_ids=list(self._cached_roadblock_ids),
+                    ego_position=np.array(self.agent.current_position, copy=True),
+                    rear_position=np.array(self.agent.rear_vehicle.current_position, copy=True),
+                    current_heading=float(self.agent.current_heading),
+                )
+            else:
+                self._deferred_steps.append({
+                    "step": self.current_step,
+                    "pdm_closed_trajectory": pdm_closed_trajectory,
+                    "planner_input": self.planner_input,
+                    "planner_initialization": planner_initialization,
+                    "cached_roadblock_ids": list(self._cached_roadblock_ids),
+                    "ego_position": np.array(self.agent.current_position, copy=True),
+                    "rear_position": np.array(self.agent.rear_vehicle.current_position, copy=True),
+                    "current_heading": float(self.agent.current_heading),
+                })
+                if self.current_step == self.num_history + self.num_future - 1:
+                    scene_score = self._current_scene_pdm_score()
+                    scene_id = self.current_scene.get("id") or self.current_scene.get("token")
+                    if scene_score is None or scene_score < self._failure_threshold:
+                        logger.info(
+                            f"Scene {scene_id} failed (PDM={scene_score}); computing deferred 8192-vocab dense rewards "
+                            f"for {len(self._deferred_steps)} steps."
+                        )
+                        self._compute_and_save_deferred_batch(self._deferred_steps)
+                    else:
+                        logger.info(
+                            f"Skipping deferred 8192-vocab dense rewards for non-failure scene {scene_id} "
+                            f"(PDM={scene_score:.4f} >= {self._failure_threshold:.2f})."
+                        )
+                    self._deferred_steps = []
 
             # # IL_plan_idx
             # self._convert_trajectory()
@@ -228,8 +299,8 @@ class DenseRewardManager(BaseManager):
             # self.save_openloop_pdm_scores()
 
 
-    def compute_pdm_scores(self, pdm_closed_trajectory):
-        """Compute PDM scores"""
+    def _prepare_step_scoring_payload(self, pdm_closed_trajectory):
+        """Prepare lightweight, zero-map-api-pickle scoring payload for current_step."""
         initial_ego_state = self.ego_states_list[self.current_step]
         initial_observation = self.observations_list[self.current_step]
 
@@ -263,52 +334,59 @@ class DenseRewardManager(BaseManager):
         centerline_discrete_path = self._pdm_closed._get_discrete_centerline(current_lane)
         self._centerline = PDMPath(centerline_discrete_path)
 
-
         # 3. Set Trajectory
         n = self.gt_array.shape[0]
         curr = np.zeros((n, 1, 3))
         curr[:, 0, :2] = initial_ego_state.rear_axle.array
         curr[:, 0, 2] = initial_ego_state.rear_axle.heading
-        pred_trajectory = self.batched_global_transform(self.gt_array, initial_ego_state.rear_axle.array, initial_ego_state.rear_axle.heading)
+        pred_trajectory = self.batched_global_transform(
+            self.gt_array, initial_ego_state.rear_axle.array, initial_ego_state.rear_axle.heading
+        )
         pred_states = np.concatenate([curr, pred_trajectory], axis=1)
-        
+
         if self.use_cuda:
-            torch_pred_states = torch.from_numpy(pred_states).double()  # convert to torch.Tensor with float64
-            torch_pred_states = torch_pred_states.unsqueeze(0)  # add batch dimension, shape becomes [1, 8192, 41, 3]
-            simulator = TorchSimulator(proposal_sampling = TrajectorySampling(num_poses=self.engine.global_config['reward_sampling_poses'] * 5, interval_length=0.1)) 
-            new_trajectory_states = simulator.simulate_proposals(torch_pred_states, initial_ego_state, batch_sim=True)
+            torch_pred_states = torch.from_numpy(pred_states).double()
+            torch_pred_states = torch_pred_states.unsqueeze(0)
+            simulator = TorchSimulator(
+                proposal_sampling=TrajectorySampling(
+                    num_poses=self.engine.global_config['reward_sampling_poses'] * 5,
+                    interval_length=0.1,
+                )
+            )
+            new_trajectory_states = simulator.simulate_proposals(
+                torch_pred_states, initial_ego_state, batch_sim=True
+            )
             new_trajectory_states = new_trajectory_states.squeeze(0)
             new_trajectory_states = new_trajectory_states.cpu().numpy()
         else:
-            simulator = PDMSimulator(proposal_sampling = TrajectorySampling(num_poses=self.engine.global_config['reward_sampling_poses'] * 5, interval_length=0.1))
-            new_trajectory_states = simulator.simulate_proposals(pred_states, initial_ego_state, batch_sim=True)
+            simulator = PDMSimulator(
+                proposal_sampling=TrajectorySampling(
+                    num_poses=self.engine.global_config['reward_sampling_poses'] * 5,
+                    interval_length=0.1,
+                )
+            )
+            new_trajectory_states = simulator.simulate_proposals(
+                pred_states, initial_ego_state, batch_sim=True
+            )
 
-        simulate_states = new_trajectory_states
+        return {
+            "pdm_closed_trajectory": pdm_closed_trajectory,
+            "simulate_states": new_trajectory_states,
+            "initial_ego_state": initial_ego_state,
+            "observation": _SlimObservation.from_observation(self._pdm_closed._observation),
+            "centerline": self._centerline,
+            "route_lane_keys": dict.fromkeys(self._pdm_closed._route_lane_dict.keys()),
+            "drivable_area_map": self._pdm_closed._drivable_area_map,
+            "map_spec": (self._nuplan_map_root, self._map_location),
+            "proposal_sampling_spec": (
+                self._proposal_sampling.num_poses,
+                self._proposal_sampling.interval_length,
+            ),
+        }
 
-        # 4. Score proposals
-        time_start = time.time()
-        simulate_states_chunks = np.array_split(simulate_states, self._num_scoring_workers)
-
-        chunks = [
-            np.concatenate([[pdm_closed_trajectory], chunk], axis=0)
-            for chunk in simulate_states_chunks
-        ]
-
-        worker_fn = partial(
-            _score_proposals_impl,
-            initial_ego_state=initial_ego_state,
-            observation=self._pdm_closed._observation,
-            centerline=self._centerline,
-            route_lane_dict=self._pdm_closed._route_lane_dict,
-            drivable_area_map=self._pdm_closed._drivable_area_map,
-            map_api=self._map_api,
-            scorer=self._pdm_closed._scorer,
-        )
-
-        results = self._scoring_pool.map(worker_fn, chunks)
-
-        # merge results
-        merged_metrics = {
+    @staticmethod
+    def _merge_chunk_metrics(results: List[Dict[str, np.ndarray]]) -> Dict[str, np.ndarray]:
+        return {
             'no_at_fault_collisions': np.concatenate([r['no_at_fault_collisions'] for r in results]),
             'drivable_area_compliance': np.concatenate([r['drivable_area_compliance'] for r in results]),
             'lane_keeping': np.concatenate([r['lane_keeping'] for r in results]),
@@ -316,8 +394,30 @@ class DenseRewardManager(BaseManager):
             'time_to_collision_within_bound': np.concatenate([r['time_to_collision_within_bound'] for r in results]),
             'comfort': np.concatenate([r['comfort'] for r in results]),
             'driving_direction_compliance': np.concatenate([r['driving_direction_compliance'] for r in results]),
-            'score': np.concatenate([r['score'] for r in results])
+            'score': np.concatenate([r['score'] for r in results]),
         }
+
+    def compute_pdm_scores(self, pdm_closed_trajectory):
+        """Compute PDM scores for current_step using zero-map-pickle worker IPC."""
+        payload = self._prepare_step_scoring_payload(pdm_closed_trajectory)
+        time_start = time.time()
+        simulate_states_chunks = np.array_split(payload["simulate_states"], self._num_scoring_workers)
+        tasks = [
+            (
+                np.concatenate([[payload["pdm_closed_trajectory"]], chunk], axis=0),
+                payload["initial_ego_state"],
+                payload["observation"],
+                payload["centerline"],
+                payload["route_lane_keys"],
+                payload["drivable_area_map"],
+                payload["map_spec"],
+                payload["proposal_sampling_spec"],
+            )
+            for chunk in simulate_states_chunks
+            if len(chunk) > 0
+        ]
+        results = self._scoring_pool.map(_score_proposals_task, tasks)
+        merged_metrics = self._merge_chunk_metrics(results)
         time_end = time.time()
         logger.info(f"Time taken: {time_end - time_start:.3f} seconds")
         return merged_metrics
@@ -604,7 +704,182 @@ class DenseRewardManager(BaseManager):
         
         return interpolated_obs
 
-    def _convert_trajectory(self):
+    def _current_scene_pdm_score(self):
+        """Read current scene's closed-loop PDM score computed earlier by MetricManager."""
+        metric_mgr = self.engine.managers.get("metric_manager")
+        if metric_mgr is None:
+            return None
+        rows = getattr(metric_mgr, "pdm_scores_list", None) or []
+        if not rows:
+            return None
+        cur_tok = (self.current_scene or {}).get("token")
+        matched = None
+        if cur_tok is not None:
+            for row in reversed(rows):
+                if row.get("token") == cur_tok:
+                    matched = row
+                    break
+        if matched is None:
+            matched = rows[-1]
+        raw_score = matched.get("score")
+        if raw_score is None:
+            return None
+        try:
+            val = float(raw_score)
+            return val if np.isfinite(val) else None
+        except (TypeError, ValueError):
+            return None
+
+    def _save_step_result(
+        self,
+        *,
+        step_idx: int,
+        pdm_results: Dict[str, Any],
+        ego_position,
+        rear_position,
+        current_heading: float,
+    ) -> None:
+        pkl_filename = f"{self.current_scene['id']}_step_{step_idx}_scores.pkl"
+        pkl_path = os.path.join(self.engine.global_config['data_output_dir'], "pdms_pkl", pkl_filename)
+        os.makedirs(os.path.dirname(pkl_path), exist_ok=True)
+
+        self._convert_trajectory(rear_position=rear_position, current_heading=current_heading)
+        target_traj = self._traj_info[SD.POSITION][
+            step_idx + 1 : step_idx + self.engine.global_config['reward_sampling_poses'] + 1, :2
+        ]
+        target_traj = target_traj - ego_position
+        target_point = self._traj_info[SD.POSITION][step_idx + 1, :2]
+        all_traj_points = self.center_traj[:, ::5, :2]
+        all_traj_points = all_traj_points[:, 1, :2]
+        losses = np.sum((all_traj_points - target_point) ** 2, axis=1)  # shape: [8192]
+        best_idx = np.argmin(losses)
+        pdm_results.update({
+            'IL_plan_idx': best_idx,
+            'target_traj': target_traj,
+        })
+
+        with open(pkl_path, 'wb') as f:
+            pickle.dump(pdm_results, f)
+
+        if not hasattr(self, 'pkl_paths_list'):
+            self.pkl_paths_list = []
+        self.pkl_paths_list.append(pkl_path)
+        prev_step = self.current_step
+        try:
+            self.current_step = step_idx
+            self.save_pkl_paths()
+        finally:
+            self.current_step = prev_step
+
+    def _compute_and_save_deferred_batch(self, deferred_steps: List[Dict[str, Any]]) -> None:
+        """Prepare all deferred rollout steps and score them across workers in one parallel batch."""
+        if not deferred_steps:
+            return
+        t_batch_start = time.time()
+        prev_step = self.current_step
+        prev_input = self.planner_input
+        prev_roadblocks = self._cached_roadblock_ids
+        prepared: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+        try:
+            for snap in deferred_steps:
+                self.current_step = snap["step"]
+                self.planner_input = snap["planner_input"]
+                self._cached_roadblock_ids = snap["cached_roadblock_ids"]
+                self._pdm_closed.initialize(snap["planner_initialization"])
+                self._map_api = snap["planner_initialization"]["map_api"]
+                payload = self._prepare_step_scoring_payload(snap["pdm_closed_trajectory"])
+                prepared.append((snap, payload))
+        finally:
+            self.current_step = prev_step
+            self.planner_input = prev_input
+            self._cached_roadblock_ids = prev_roadblocks
+
+        t_prep_done = time.time()
+        n_steps = len(prepared)
+        if n_steps >= 2:
+            target_tasks = max(n_steps, self._num_scoring_workers * 3)
+            chunks_per_step = max(1, min(4, (target_tasks + n_steps - 1) // n_steps))
+        else:
+            chunks_per_step = self._num_scoring_workers
+
+        tasks = []
+        step_chunk_ranges: List[Tuple[int, int]] = []
+        for _snap, payload in prepared:
+            start_idx = len(tasks)
+            state_chunks = np.array_split(payload["simulate_states"], chunks_per_step)
+            for chunk in state_chunks:
+                if len(chunk) == 0:
+                    continue
+                tasks.append(
+                    (
+                        np.concatenate([[payload["pdm_closed_trajectory"]], chunk], axis=0),
+                        payload["initial_ego_state"],
+                        payload["observation"],
+                        payload["centerline"],
+                        payload["route_lane_keys"],
+                        payload["drivable_area_map"],
+                        payload["map_spec"],
+                        payload["proposal_sampling_spec"],
+                    )
+                )
+            step_chunk_ranges.append((start_idx, len(tasks)))
+
+        chunk_results = self._scoring_pool.map(_score_proposals_task, tasks, chunksize=1)
+        t_score_done = time.time()
+
+        for (snap, _payload), (s_idx, e_idx) in zip(prepared, step_chunk_ranges):
+            merged_metrics = self._merge_chunk_metrics(chunk_results[s_idx:e_idx])
+            self._save_step_result(
+                step_idx=snap["step"],
+                pdm_results=merged_metrics,
+                ego_position=snap["ego_position"],
+                rear_position=snap["rear_position"],
+                current_heading=snap["current_heading"],
+            )
+        t_batch_end = time.time()
+        logger.info(
+            f"Deferred 8192-vocab batch ({n_steps} steps, {len(tasks)} tasks, {self._num_scoring_workers} workers): "
+            f"prep={t_prep_done - t_batch_start:.2f}s, score={t_score_done - t_prep_done:.2f}s, "
+            f"save={t_batch_end - t_score_done:.2f}s, total={t_batch_end - t_batch_start:.2f}s"
+        )
+
+    def _compute_and_save_step(
+        self,
+        *,
+        step_idx: int,
+        pdm_closed_trajectory,
+        planner_input,
+        planner_initialization,
+        cached_roadblock_ids,
+        ego_position,
+        rear_position,
+        current_heading: float,
+    ) -> None:
+        """Compute and serialize 8192-vocab PDM scores for one rollout step."""
+        prev_step = self.current_step
+        prev_input = self.planner_input
+        prev_roadblocks = self._cached_roadblock_ids
+        try:
+            self.current_step = step_idx
+            self.planner_input = planner_input
+            self._cached_roadblock_ids = cached_roadblock_ids
+            self._pdm_closed.initialize(planner_initialization)
+            self._map_api = planner_initialization["map_api"]
+
+            pdm_results = self.compute_pdm_scores(pdm_closed_trajectory)
+            self._save_step_result(
+                step_idx=step_idx,
+                pdm_results=pdm_results,
+                ego_position=ego_position,
+                rear_position=rear_position,
+                current_heading=current_heading,
+            )
+        finally:
+            self.current_step = prev_step
+            self.planner_input = prev_input
+            self._cached_roadblock_ids = prev_roadblocks
+
+    def _convert_trajectory(self, rear_position=None, current_heading=None):
         """
         Convert 8192 raw trajectories to waypoints format using PyTorch
         """
@@ -617,20 +892,108 @@ class DenseRewardManager(BaseManager):
         human_heading = human_traj[:, :, 2]
         human_xy = human_traj[:, :, :2]
         
-        ego2local_translation = torch.tensor(self.agent.rear_vehicle.current_position, device=self.device, dtype=dtype)
+        rear_pos = self.agent.rear_vehicle.current_position if rear_position is None else rear_position
+        heading_val = self.agent.current_heading if current_heading is None else float(current_heading)
+        ego2local_translation = torch.tensor(rear_pos, device=self.device, dtype=dtype)
         ego2local_rotation = torch.tensor([
-            [np.cos(self.agent.current_heading), -np.sin(self.agent.current_heading)],
-            [np.sin(self.agent.current_heading), np.cos(self.agent.current_heading)]
+            [np.cos(heading_val), -np.sin(heading_val)],
+            [np.sin(heading_val), np.cos(heading_val)]
         ], device=self.device, dtype=dtype)
         
         local_traj = torch.matmul(human_xy, ego2local_rotation.T) + ego2local_translation
-        self.local_heading = human_heading + self.agent.current_heading
+        self.local_heading = human_heading + heading_val
 
         rear_2_center_translation = torch.stack([
             self.rear_axle_to_center * torch.cos(self.local_heading),
             self.rear_axle_to_center * torch.sin(self.local_heading)
         ], dim=-1)  # shape: [8192, 41, 2]
         self.center_traj = (local_traj + rear_2_center_translation).cpu().numpy()  # shape: [8192, 41, 2]
+
+_WORKER_MAP_API_CACHE: Dict[Tuple[str, str], Any] = {}
+_WORKER_SCORER_CACHE: Dict[Tuple[int, float], PDMScorer] = {}
+
+
+class _SlimObservation:
+    """Minimal picklable view of PDMObservation exposing only fields read by PDMScorer."""
+
+    __slots__ = (
+        "_occupancy_maps",
+        "_global_to_local_idcs",
+        "collided_track_ids",
+        "red_light_token",
+        "unique_objects",
+    )
+
+    def __init__(
+        self,
+        occupancy_maps,
+        global_to_local_idcs,
+        collided_track_ids,
+        red_light_token,
+        unique_objects,
+    ):
+        self._occupancy_maps = occupancy_maps
+        self._global_to_local_idcs = global_to_local_idcs
+        self.collided_track_ids = collided_track_ids
+        self.red_light_token = red_light_token
+        self.unique_objects = unique_objects
+
+    @classmethod
+    def from_observation(cls, obs: PDMObservation) -> "_SlimObservation":
+        return cls(
+            occupancy_maps=list(obs._occupancy_maps),
+            global_to_local_idcs=list(obs._global_to_local_idcs),
+            collided_track_ids=list(obs.collided_track_ids),
+            red_light_token=obs.red_light_token,
+            unique_objects=dict(obs.unique_objects),
+        )
+
+    def __getitem__(self, time_idx):
+        return self._occupancy_maps[self._global_to_local_idcs[time_idx]]
+
+
+def _get_worker_map_api(nuplan_map_root: str, map_location: str):
+    key = (str(nuplan_map_root), str(map_location))
+    cached = _WORKER_MAP_API_CACHE.get(key)
+    if cached is None:
+        cached = get_maps_api(nuplan_map_root, "nuplan-maps-v1.0", map_location)
+        _WORKER_MAP_API_CACHE[key] = cached
+    return cached
+
+
+def _get_worker_scorer(num_poses: int, interval_length: float) -> PDMScorer:
+    key = (int(num_poses), float(interval_length))
+    cached = _WORKER_SCORER_CACHE.get(key)
+    if cached is None:
+        cached = PDMScorer(TrajectorySampling(num_poses=int(num_poses), interval_length=float(interval_length)))
+        _WORKER_SCORER_CACHE[key] = cached
+    return cached
+
+
+def _score_proposals_task(task) -> Dict[str, np.ndarray]:
+    (
+        simulate_states_chunk,
+        initial_ego_state,
+        observation,
+        centerline,
+        route_lane_keys,
+        drivable_area_map,
+        map_spec,
+        proposal_sampling_spec,
+    ) = task
+    map_api = _get_worker_map_api(map_spec[0], map_spec[1])
+    scorer = _get_worker_scorer(proposal_sampling_spec[0], proposal_sampling_spec[1])
+    return _score_proposals_impl(
+        simulate_states_chunk=simulate_states_chunk,
+        initial_ego_state=initial_ego_state,
+        observation=observation,
+        centerline=centerline,
+        route_lane_dict=route_lane_keys,
+        drivable_area_map=drivable_area_map,
+        map_api=map_api,
+        scorer=scorer,
+    )
+
 
 def _score_proposals_impl(
     simulate_states_chunk,

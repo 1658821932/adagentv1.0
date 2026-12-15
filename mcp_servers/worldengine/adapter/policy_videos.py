@@ -5,11 +5,11 @@ from pathlib import Path
 import shutil
 
 
-def collect_policy_videos(result_dir, worldengine_root, started_at):
+def collect_policy_videos(result_dir, worldengine_root, started_at, *, allow_legacy_fallback: bool = True):
     folder = Path(result_dir) / 'videos'
     owned = sorted(folder.glob('*.mp4'))
     records = []
-    if not owned:
+    if not owned and allow_legacy_fallback:
         legacy = Path(worldengine_root) / 'projects/SimEngine/dbg/video_visualizer'
         sources = []
         for path in legacy.glob('*/*.mp4'):

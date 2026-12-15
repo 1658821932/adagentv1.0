@@ -92,14 +92,14 @@ class NAVFormerClient(BaseClient):
 
         # Start waiting NAVFormer output
         while not os.path.exists(traj_file_path):
-            time.sleep(0.2)
+            time.sleep(0.03)
 
         while True:
             try:
                 ego_traj = np.load(traj_file_path)
                 break
             except Exception:    # in case the file is not ready yet
-                time.sleep(0.1)
+                time.sleep(0.03)
 
         ego_traj = np.concatenate([np.zeros((1, 3)), ego_traj], axis=0)
         ego_heading = ego_traj[:, 2]

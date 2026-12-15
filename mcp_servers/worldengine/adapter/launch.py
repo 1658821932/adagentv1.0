@@ -69,6 +69,10 @@ def build_commands(args, environ):
         options["+num_scenarios"] = int(env["NUM_SCENARIOS"])
     native_adapter = Path(__file__).with_name('native_simulation.py')
     sim = [sim_python, str(native_adapter), str(simroot / "worldengine/runner/run_simulation.py"), *[f"{k}={json.dumps(v) if isinstance(v,str) and (' ' in v or '[' in v or ',' in v) else v}" for k,v in options.items()]]
+    cold_sim = sim
+    if env.get('ADAGENT_SIM_PREWARM_SOCKET'):
+        sim = [sim_python, str(Path(__file__).with_name('simulator_prewarm.py')), 'client',
+               '--socket', env['ADAGENT_SIM_PREWARM_SOCKET'], '--', *cold_sim]
     planner_options = {
         "sim.monitored_folder": str(result / "frames"), "sim.plan_save_path": str(result / "plan_traj"),
         "sim.merged_ann_save_dir": str(result / "merged_ann_files"), "sim.clean_temp_files": False,
@@ -94,6 +98,12 @@ def build_commands(args, environ):
     if alg is not cold_alg:
         effective['planner_prewarm']=dict(socket_path=env['ADAGENT_VAD_PREWARM_SOCKET'],
             scope='framework_imports_only_fresh_model_per_candidate',cold_command=cold_alg)
+    if sim is not cold_sim:
+        effective['simulator_prewarm'] = dict(
+            socket_path=env['ADAGENT_SIM_PREWARM_SOCKET'],
+            scope='framework_imports_only_prefork_per_job',
+            cold_command=cold_sim,
+        )
     return sim, alg, simroot, algroot, result, env, effective
 
 

@@ -1,7 +1,9 @@
 """Failure analyzer: deterministic kinematics/BEV, BEV VLM script, optional 8-cam env."""
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -18,8 +20,41 @@ from .schemas import Output
 from .visual_check import VisualCheckError, check as visual_check, check_bev
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_TIMEOUT_S = 300.0
+TOOL01_CACHE_DIR = PROJECT_ROOT / "outputs" / "retrieval_index" / "tool01_cache"
+DEFAULT_TIMEOUT_S = max(60.0, float(os.getenv("ADAGENT_TOOL01_TIMEOUT_S") or "600"))
 TOOL = "failure_analyzer"
+
+
+def _cache_path(simulation: str, token: str) -> Path:
+    digest = hashlib.sha256(f"{simulation}\0{token}".encode("utf-8")).hexdigest()[:24]
+    return TOOL01_CACHE_DIR / f"{digest}.json"
+
+
+def _read_cached_result(simulation: str, token: str) -> dict[str, Any] | None:
+    path = _cache_path(simulation, token)
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        res = payload.get("result") if isinstance(payload, dict) else None
+        if not isinstance(res, dict):
+            return None
+        validated = Output.model_validate(res).model_dump()
+        bev = Path(str(validated.get("bev_image") or ""))
+        traj = Path(str((validated.get("kinematics") or {}).get("trajectory_ref") or ""))
+        if not bev.is_file() or not traj.is_file():
+            return None
+        return {"status": "success", "tool": TOOL, "result": validated, "meta": {"cached": True}}
+    except Exception:
+        return None
+
+
+def _write_cached_result(simulation: str, token: str, payload: dict[str, Any]) -> None:
+    path = _cache_path(simulation, token)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def _token(input_data: dict[str, Any]) -> str:
@@ -187,7 +222,24 @@ def run(input_data: dict[str, Any], *, runs_root=None) -> dict[str, Any]:
         return {"status": "error", "tool": TOOL,
                 "error": {"type": "input_error", "stage": "input", "message": str(error), "evidence_dir": ""}}
 
-    timeout = float(input_data.get("timeout") or DEFAULT_TIMEOUT_S)
+    use_cache = (
+        runs_root is None
+        and not bool(input_data.get("bypass_cache"))
+        and os.getenv("ADAGENT_TOOL01_NO_CACHE") != "1"
+    )
+    if use_cache:
+        cached = _read_cached_result(simulation, token)
+        if cached is not None:
+            return cached
+
+    env_default_t = DEFAULT_TIMEOUT_S
+    raw_env_t = (os.getenv("ADAGENT_TOOL01_TIMEOUT_S") or "").strip()
+    if raw_env_t:
+        try:
+            env_default_t = max(1.0, float(raw_env_t))
+        except ValueError:
+            pass
+    timeout = float(input_data.get("timeout") or env_default_t)
     run_dir = evidence.new_run_dir(simulation, token, root=runs_root)
     evidence.write_manifest(run_dir, tool=TOOL, status="running", stage="start",
                             simulation=simulation, token=token, run_id=run_dir.name,
@@ -243,6 +295,11 @@ def run(input_data: dict[str, Any], *, runs_root=None) -> dict[str, Any]:
         dumped["evidence_dir"] = str(run_dir)
         result["result"] = dumped
         evidence.write_manifest(run_dir, status="success", stage="done", finished_at=evidence.stamp())
+        if use_cache:
+            try:
+                _write_cached_result(simulation, token, result)
+            except OSError:
+                pass
         return result
 
     error = result.get("error")

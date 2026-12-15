@@ -1,5 +1,8 @@
 """Budgeted control optimization followed by full reference/behavior acceptance."""
 import json
+import multiprocessing
+import os
+import time
 
 import numpy as np
 
@@ -10,6 +13,20 @@ from vehicle_control_search import ControlSearch
 
 
 MIN_STRICT_FINALISTS=6
+MAX_STRICT_FINALISTS = int(os.getenv("ADAGENT_MAX_STRICT_FINALISTS", "24"))
+MAX_STRICT_SCREEN_SECONDS = float(os.getenv("ADAGENT_MAX_STRICT_SCREEN_SECONDS", "90.0"))
+STRICT_SCREEN_WORKERS = max(1, int(os.getenv("ADAGENT_STRICT_SCREEN_WORKERS", "6")))
+
+_FORK_EDITOR = None
+
+
+def _init_fork_worker():
+    for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        os.environ[var] = "1"
+
+
+def _screen_controls_worker(op):
+    return _FORK_EDITOR.construct_controls(op, persist=False)
 
 
 def finalist_order(ranked):
@@ -97,22 +114,151 @@ def construct_pool(editor, arguments, connector_plan=None):
         initial_record = records['attempt_001']
         proposals = [initial_record] + [record for _, _, record in finalist_order(ranked) if record is not initial_record]
         strict_stop_reason='all_optimization_records_screened'
+        strict_started = time.monotonic()
+        max_finalists = max(MIN_STRICT_FINALISTS, MAX_STRICT_FINALISTS)
+
+        screen_queue = []
         for record in proposals:
-            arrays, _ = search.simulate(record['controls'],record.get('initial_pose_adjustment'))
+            arrays, _ = search.simulate(record['controls'], record.get('initial_pose_adjustment'))
             xy = arrays[0]
-            if any(np.sqrt(np.mean(np.sum((xy-previous)**2, axis=1))) < .10 for previous in paths):
+            if any(np.sqrt(np.mean(np.sum((xy - previous) ** 2, axis=1))) < .10 for previous in paths):
                 continue
-            candidate = editor.construct_controls(operation(record),persist=False)
-            candidate['candidate_id']=None
+            paths.append(xy)
+            screen_queue.append(record)
+            if len(screen_queue) >= max_finalists:
+                break
+
+        def _record_screened(record, candidate):
+            nonlocal strict_stop_reason
+            candidate['candidate_id'] = None
             category = ('goal_candidate' if candidate['reference_screen_passed'] and candidate['construction_goal']['goal_met']
                         else 'fallback' if candidate['reference_screen_passed'] else 'repair_material')
             verified.append(dict(category=category, attempt_id=record['attempt_id'], guidance_cost=record['guidance_cost'],
-                search_metrics=record.get('search_metrics',{}), search_phase=record.get('search_phase'),
+                search_metrics=record.get('search_metrics', {}), search_phase=record.get('search_phase'),
                 continuation_source=record.get('continuation_source'), **candidate))
-            paths.append(xy)
-            if len(verified)>=MIN_STRICT_FINALISTS and any(item.get('pdm_probe_eligible') for item in verified):
-                strict_stop_reason='qualified_candidate_found_after_minimum'
-                break
+            if len(verified) >= MIN_STRICT_FINALISTS and any(item.get('pdm_probe_eligible') for item in verified):
+                strict_stop_reason = 'qualified_candidate_found_after_minimum'
+                return True
+            if len(verified) >= max_finalists:
+                strict_stop_reason = 'max_strict_finalists_reached'
+                return True
+            if len(verified) >= MIN_STRICT_FINALISTS and (time.monotonic() - strict_started) >= MAX_STRICT_SCREEN_SECONDS:
+                strict_stop_reason = 'strict_screen_time_budget_reached'
+                return True
+            return False
+
+        stopped = False
+        if screen_queue:
+            first_record = screen_queue[0]
+            stopped = _record_screened(first_record, editor.construct_controls(operation(first_record), persist=False))
+            remaining_queue = screen_queue[1:]
+            if not stopped and remaining_queue:
+                workers = max(1, int(STRICT_SCREEN_WORKERS))
+                use_fork = workers > 1 and len(remaining_queue) > 1
+                next_idx = 0
+                if use_fork:
+                    global _FORK_EDITOR
+                    try:
+                        ctx = multiprocessing.get_context("fork")
+                        pool_size = min(workers, len(remaining_queue))
+                        _FORK_EDITOR = editor
+                        with ctx.Pool(processes=pool_size, initializer=_init_fork_worker) as pool:
+                            while next_idx < len(remaining_queue) and not stopped:
+                                if len(verified) < MIN_STRICT_FINALISTS:
+                                    wave_size = max(1, min(len(remaining_queue) - next_idx, MIN_STRICT_FINALISTS - len(verified)))
+                                else:
+                                    wave_size = min(workers, len(remaining_queue) - next_idx)
+                                batch = remaining_queue[next_idx:next_idx + wave_size]
+                                candidates = pool.map(_screen_controls_worker, [operation(record) for record in batch])
+                                next_idx += wave_size
+                                for record, candidate in zip(batch, candidates):
+                                    if _record_screened(record, candidate):
+                                        stopped = True
+                                        break
+                    except (OSError, ValueError, RuntimeError):
+                        use_fork = False
+                    finally:
+                        _FORK_EDITOR = None
+                if not use_fork:
+                    for record in remaining_queue[next_idx:]:
+                        candidate = editor.construct_controls(operation(record), persist=False)
+                        if _record_screened(record, candidate):
+                            break
+        if not any(item.get('pdm_probe_eligible') for item in verified):
+            try:
+                from post_contact_continuation import is_post_contact_repairable, repair_post_contact_controls
+                repair_candidates = [
+                    item for item in sorted(
+                        verified,
+                        key=lambda c: (len(c['failed_checks']), goal_cost(c['construction_goal']['dense']), c['guidance_cost']),
+                    )
+                    if is_post_contact_repairable(item, editor, arguments)
+                ]
+                repair_deadline = time.monotonic() + float(os.getenv('ADAGENT_POST_CONTACT_REPAIR_BUDGET_S', '8.0'))
+                for item in repair_candidates[:3]:
+                    rem_budget = repair_deadline - time.monotonic()
+                    if rem_budget <= 0.3:
+                        break
+                    src_rec = records.get(item['attempt_id'])
+                    if src_rec is None:
+                        continue
+                    repaired = repair_post_contact_controls(
+                        editor,
+                        src_rec['controls'],
+                        parent_candidate_id=arguments['parent_candidate_id'],
+                        initial_pose_adjustment=src_rec.get('initial_pose_adjustment'),
+                        first_contact_time_s=float(item['first_contact_time_s']),
+                        arguments=arguments,
+                        time_budget_s=min(4.0, rem_budget),
+                    )
+                    if repaired is None:
+                        continue
+                    new_controls, new_cand, cont_tag = repaired
+                    new_aid = f"{item['attempt_id']}_cont"
+                    new_rec = dict(src_rec, attempt_id=new_aid, controls=new_controls, continuation_source=cont_tag)
+                    records[new_aid] = new_rec
+                    new_cand['candidate_id'] = None
+                    new_cat = (
+                        'goal_candidate' if new_cand['reference_screen_passed'] and new_cand['construction_goal']['goal_met']
+                        else 'fallback' if new_cand['reference_screen_passed'] else 'repair_material'
+                    )
+                    verified.append(dict(
+                        category=new_cat,
+                        attempt_id=new_aid,
+                        guidance_cost=src_rec['guidance_cost'],
+                        search_metrics=src_rec.get('search_metrics', {}),
+                        search_phase=src_rec.get('search_phase'),
+                        continuation_source=cont_tag,
+                        **new_cand,
+                    ))
+                    if new_cat == 'goal_candidate':
+                        strict_stop_reason = 'post_contact_continuation_repaired'
+                        break
+            except Exception:
+                pass
+        if not any(item.get('pdm_probe_eligible') for item in verified):
+            try:
+                from post_contact_continuation import resolve_blocking_background_vehicles
+                bg_resolved = resolve_blocking_background_vehicles(editor, verified, records, operation, arguments)
+                if bg_resolved is not None:
+                    new_aid, new_rec, new_cand, bg_tag = bg_resolved
+                    new_cat = (
+                        'goal_candidate' if new_cand['reference_screen_passed'] and new_cand['construction_goal']['goal_met']
+                        else 'fallback' if new_cand['reference_screen_passed'] else 'repair_material'
+                    )
+                    verified.append(dict(
+                        category=new_cat,
+                        attempt_id=new_aid,
+                        guidance_cost=new_rec['guidance_cost'],
+                        search_metrics=new_rec.get('search_metrics', {}),
+                        search_phase=new_rec.get('search_phase'),
+                        continuation_source=bg_tag,
+                        **new_cand,
+                    ))
+                    if new_cat in ('goal_candidate', 'fallback'):
+                        strict_stop_reason = bg_tag
+            except Exception:
+                pass
         verified.sort(key=lambda candidate: (
             0 if candidate['category']=='goal_candidate' else 1 if candidate['category']=='fallback' else 2,
             len(candidate['failed_checks']), goal_cost(candidate['construction_goal']['dense']), candidate['guidance_cost']))

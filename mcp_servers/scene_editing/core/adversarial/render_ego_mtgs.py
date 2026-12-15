@@ -89,8 +89,9 @@ def camera_intrinsics(camera, width, height):
     return new_intrinsic, inverse_maps, width, height
 
 
-def instantiate_models(asset, worldengine_dir):
+def instantiate_models(asset, worldengine_dir, hidden_tokens=None):
     import types
+    hidden = {str(t) for t in (hidden_tokens or ()) if t}
     worldengine_dir = Path(worldengine_dir).resolve()
     namespaces = {
         'worldengine':worldengine_dir/'worldengine',
@@ -112,6 +113,9 @@ def instantiate_models(asset, worldengine_dir):
         'RigidSubModel':RigidPortableSubModel, 'MirroredRigidSubModel':MirroredRigidPortableSubModel}
     models = {}
     for name, atom in asset.items():
+        token_suffix = name.split('_')[-1]
+        if token_suffix in hidden and name not in ('background', 'skybox'):
+            continue
         converted = convert_to_attribute_dict(atom)
         model_type = atom['config']['type']
         if model_type not in classes:
@@ -199,7 +203,20 @@ def run(input_dir, parent_run, candidate_id, output, worldengine_dir, selected_f
         actor_policy='Background, skybox and all rigid actors use unmodified MTGS checkpoint log replay at exact timestamps',
         physical_execution='not_run', carla_executed=False)
     atomic_json(output/'config.json', config)
-    models = instantiate_models(asset, worldengine_dir)
+    hidden_tokens = []
+    for meta_name in ('background-edits.json', 'freeze-info.json'):
+        mp = input_dir / meta_name
+        if mp.is_file():
+            try:
+                md = json.loads(mp.read_text())
+                if isinstance(md, dict):
+                    hidden_tokens.extend(md.get('removed_tracks') or [])
+                    bg = md.get('background_edits')
+                    if isinstance(bg, dict):
+                        hidden_tokens.extend(bg.get('removed_tracks') or [])
+            except Exception:
+                pass
+    models = instantiate_models(asset, worldengine_dir, hidden_tokens=hidden_tokens)
     from road_height import RoadHeightMap, ego_height_reference
     road_map = RoadHeightMap.load(input_dir)
     height_ref = ego_height_reference(frames, road_map, recon_translation, calibration=calibration)

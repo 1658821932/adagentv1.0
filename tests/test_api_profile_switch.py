@@ -192,3 +192,41 @@ def test_dotenv_fallback_accepts_spaced_assignments(api_file, monkeypatch):
     api_config.load_credentials()
     import os
     assert os.environ["API_KEY_1"] == "offline-fake-credential-one"
+
+
+def test_multi_key_pool_slot_selection_and_redaction(api_file, monkeypatch):
+    from agent.llm_client import LLMClient
+    from mcp_servers.scene_editing.adapter.service import backend_api_env
+
+    config = json.loads(api_file.read_text())
+    config["pool_prof"] = {
+        "base_url": "https://provider.invalid/v1",
+        "model": "pool-model",
+        "api_key_env": "API_KEY_1",
+        "api_key_envs": ["API_KEY_1", "API_KEY_2", "API_KEY_3"],
+        "timeout": 120,
+        "max_tokens": 4096,
+    }
+    config["active_profile"] = "pool_prof"
+    api_file.write_text(json.dumps(config))
+
+    env = {"API_KEY_1": "offline-key-a", "API_KEY_2": "offline-key-b", "API_KEY_3": "offline-key-c"}
+    p0 = api_config.get_profile("pool_prof", require_key=True, environ=env, key_slot=0)
+    p1 = api_config.get_profile("pool_prof", require_key=True, environ=env, key_slot=1)
+    p4 = api_config.get_profile("pool_prof", require_key=True, environ=env, key_slot=4)
+    assert p0["api_keys"] == ["offline-key-a", "offline-key-b", "offline-key-c"]
+    assert (p0["api_key"], p1["api_key"], p4["api_key"]) == ("offline-key-a", "offline-key-b", "offline-key-b")
+
+    monkeypatch.setenv("API_KEY_1", "offline-key-a")
+    monkeypatch.setenv("API_KEY_2", "offline-key-b")
+    monkeypatch.setenv("API_KEY_3", "offline-key-c")
+    with patch.dict("sys.modules", {"openai": SimpleNamespace(OpenAI=Mock(), Timeout=Mock())}):
+        c0 = LLMClient(key_slot=0)
+        c2 = LLMClient(key_slot=2)
+    assert (c0.api_key, c2.api_key) == ("offline-key-a", "offline-key-c")
+    assert c0._api_keys == ["offline-key-a", "offline-key-b", "offline-key-c"]
+
+    backend = Path(__file__).resolve().parents[1] / "mcp_servers/scene_editing/core/adversarial/editing_backend.py"
+    inj0 = backend_api_env(["python", str(backend)], {}, key_slot=0)
+    inj2 = backend_api_env(["python", str(backend)], {}, key_slot=2)
+    assert (inj0["ADVERSARIAL_API_KEY"], inj2["ADVERSARIAL_API_KEY"]) == ("offline-key-a", "offline-key-c")

@@ -46,11 +46,15 @@ def rejected_scene_tokens(agent_log_dir: str | None) -> list[str]:
             output = entry.get("result") or {}
             res = output.get("result") or {}
             if tool == "edit_planner":
-                tok = normalize_scene_token(res.get("scene_token"))
-                if tok and output.get("status") == "success" and res.get("suitability") in {
-                    "unsuitable", "needs_information",
-                }:
-                    rejected.add(tok)
+                if output.get("status") == "success":
+                    tok = normalize_scene_token(res.get("scene_token"))
+                    if tok and res.get("suitability") in {"unsuitable", "needs_information"}:
+                        rejected.add(tok)
+                    for ev in res.get("candidate_evaluations") or []:
+                        if isinstance(ev, dict) and ev.get("suitability") in {"unsuitable", "needs_information"}:
+                            ev_tok = normalize_scene_token(ev.get("scene_token"))
+                            if ev_tok:
+                                rejected.add(ev_tok)
             elif tool == "attack_vehicle_editor":
                 if output.get("status") != "success" or res.get("status") != "completed":
                     tok = normalize_scene_token(res.get("scene_token") or res.get("scene_id"))
@@ -66,11 +70,15 @@ def rejected_scene_tokens(agent_log_dir: str | None) -> list[str]:
             except (OSError, json.JSONDecodeError):
                 continue
             res = output.get("result") or {}
-            tok = normalize_scene_token(res.get("scene_token"))
-            if tok and output.get("status") == "success" and res.get("suitability") in {
-                "unsuitable", "needs_information",
-            }:
-                rejected.add(tok)
+            if output.get("status") == "success":
+                tok = normalize_scene_token(res.get("scene_token"))
+                if tok and res.get("suitability") in {"unsuitable", "needs_information"}:
+                    rejected.add(tok)
+                for ev in res.get("candidate_evaluations") or []:
+                    if isinstance(ev, dict) and ev.get("suitability") in {"unsuitable", "needs_information"}:
+                        ev_tok = normalize_scene_token(ev.get("scene_token"))
+                        if ev_tok:
+                            rejected.add(ev_tok)
 
         for path in tools_dir.glob("step_*_attack_vehicle_editor/output.json"):
             try:
@@ -86,7 +94,12 @@ def rejected_scene_tokens(agent_log_dir: str | None) -> list[str]:
     return sorted(rejected)
 
 
-def collect_excluded_scene_tokens(input_data: dict, agent_log_dir: str | None) -> list[str]:
+def collect_excluded_scene_tokens(
+    input_data: dict,
+    agent_log_dir: str | None,
+    *,
+    source_token: str | None = None,
+) -> list[str]:
     """Merge single-run rejections, explicit Tool 03 input exclusions, and batch pool file."""
     excluded = set(rejected_scene_tokens(agent_log_dir))
     explicit = input_data.get("exclude_scene_tokens") or []
@@ -97,7 +110,7 @@ def collect_excluded_scene_tokens(input_data: dict, agent_log_dir: str | None) -
                 excluded.add(tok)
     batch_file = os.environ.get(EXCLUDE_ENV_VAR)
     if batch_file:
-        excluded.update(load_excluded_scene_tokens(batch_file))
+        excluded.update(load_excluded_scene_tokens(batch_file, source_token=source_token))
     return sorted(excluded)
 
 
@@ -118,9 +131,28 @@ def retrieve_video(input_data: dict) -> dict:
         )
 
     run = current_run("sentry_video_search")
-    excluded = collect_excluded_scene_tokens(input_data, run.manifest.get("agent_log_dir"))
+    query_profile = None
+    failure_analysis = input_data.get("failure_analysis")
+    structured_filter = input_data.get("structured_filter")
+    if failure_analysis is not None:
+        from common.scene_catalog import derive_query_profile
+        query_profile = derive_query_profile(failure_analysis, structured_filter)
+    elif isinstance(structured_filter, dict) and structured_filter:
+        query_profile = dict(structured_filter)
+
+    src_tok = None
+    if isinstance(query_profile, dict):
+        src_tok = normalize_scene_token(query_profile.get("source_token"))
+    excluded = collect_excluded_scene_tokens(
+        input_data,
+        run.manifest.get("agent_log_dir"),
+        source_token=src_tok,
+    )
     if excluded:
         run.update(excluded_scene_tokens=excluded)
+
+    top_k = int(input_data.get("top_k") or 5)
+    use_rerank = bool(input_data.get("use_rerank", True))
 
     proc = run_logged(
         [str(VIDEO_RETRIEVER_PYTHON), "-m", "mcp_servers.sentry_video_search.adapter.runner"],
@@ -128,6 +160,9 @@ def retrieve_video(input_data: dict) -> dict:
             "requirement": requirement.strip(),
             "library": library,
             "excluded_scene_tokens": excluded,
+            "query_profile": query_profile,
+            "top_k": top_k,
+            "use_rerank": use_rerank,
         }, ensure_ascii=False),
         cwd=PROJECT_ROOT,
         env=run.child_env(),

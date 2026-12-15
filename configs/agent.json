@@ -1,6 +1,6 @@
 {
   "agent": {
-    "max_steps": 20
+    "max_steps": 28
   },
   "orchestrator": {
     "decision_correction_attempts": 5
